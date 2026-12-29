@@ -261,6 +261,21 @@ func TestNativeLibraryIsolationPlaybackAndGateway(t *testing.T) {
 		t.Fatalf("gateway items: %d %s", gwRec.Code, gwRec.Body.String())
 	}
 
+	// Unauthenticated image fetch with hyphenated UUID (as Wholphin/Coil sends on Android TV).
+	hyphMovieID := movieID[:8] + "-" + movieID[8:12] + "-" + movieID[12:16] + "-" + movieID[16:20] + "-" + movieID[20:]
+	gwImgRec := httptest.NewRecorder()
+	h.ServeHTTP(gwImgRec, httptest.NewRequest("GET", "/jellyfin/Items/"+hyphMovieID+"/Images/Primary?fillWidth=400", nil))
+	if gwImgRec.Code != 200 {
+		t.Fatalf("unauthenticated hyphenated gateway image: %d", gwImgRec.Code)
+	}
+	gwItemReq := httptest.NewRequest("GET", "/jellyfin/Items/"+hyphMovieID, nil)
+	gwItemReq.Header.Set("X-Emby-Token", authOut.AccessToken)
+	gwItemRec := httptest.NewRecorder()
+	h.ServeHTTP(gwItemRec, gwItemReq)
+	if gwItemRec.Code != 200 || !strings.Contains(gwItemRec.Body.String(), "Arrival") {
+		t.Fatalf("hyphenated gateway item: %d %s", gwItemRec.Code, gwItemRec.Body.String())
+	}
+
 	// 6b. Quick Connect flow for Wholphin / Android TV (including passwordless Pocket Core SSO users!).
 	qcEnabledRec := httptest.NewRecorder()
 	h.ServeHTTP(qcEnabledRec, httptest.NewRequest("GET", "/jellyfin/QuickConnect/Enabled", nil))

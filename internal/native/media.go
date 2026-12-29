@@ -16,9 +16,18 @@ import (
 	"github.com/abjelosevic88/pocket-homelab-watch/internal/jellyfin"
 )
 
+// normUUID strips dashes from 36-char Jellyfin UUIDs so both hyphenated and 32-hex IDs match.
+func normUUID(id string) string {
+	if len(id) == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-' {
+		return strings.ToLower(strings.ReplaceAll(id, "-", ""))
+	}
+	return id
+}
+
 // ServeImage serves artwork for a native item or person, generating an episode still via FFmpeg if needed.
 func (e *Engine) ServeImage(w http.ResponseWriter, r *http.Request, id, imgType string) bool {
 	ctx := r.Context()
+	id = normUUID(id)
 	// Check person first if not an item.
 	it, err := e.store.GetNativeItem(ctx, id)
 	if err != nil {
@@ -32,8 +41,8 @@ func (e *Engine) ServeImage(w http.ResponseWriter, r *http.Request, id, imgType 
 	}
 
 	var path string
-	switch imgType {
-	case "Primary":
+	switch strings.ToLower(imgType) {
+	case "primary":
 		if it.Type == "Episode" {
 			path = it.ThumbPath
 			if path == "" && it.Path != "" && e.ffmpegBin != "" {
@@ -45,12 +54,12 @@ func (e *Engine) ServeImage(w http.ResponseWriter, r *http.Request, id, imgType 
 		} else {
 			path = it.PosterPath
 		}
-	case "Backdrop":
+	case "backdrop":
 		path = it.BackdropPath
 		if path == "" {
 			path = it.ThumbPath
 		}
-	case "Thumb":
+	case "thumb", "banner", "art":
 		path = it.ThumbPath
 		if path == "" {
 			path = it.BackdropPath
@@ -58,7 +67,7 @@ func (e *Engine) ServeImage(w http.ResponseWriter, r *http.Request, id, imgType 
 		if path == "" && it.Type == "Episode" && it.Path != "" && e.ffmpegBin != "" {
 			path = e.ensureEpisodeThumb(ctx, it.ID, it.Path, it.RunTimeTicks)
 		}
-	case "Logo":
+	case "logo":
 		path = it.LogoPath
 	default:
 		path = it.PosterPath

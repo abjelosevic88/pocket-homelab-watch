@@ -32,18 +32,60 @@ var (
 	reGWUserData       = regexp.MustCompile(`(?i)^/UserItems/([^/]+)/UserData$`)
 	reGWVideoStream    = regexp.MustCompile(`(?i)^/Videos/([^/]+)/stream(?:\.[a-z0-9]+)?$`)
 	reGWVideoHLS       = regexp.MustCompile(`(?i)^/Videos/([^/]+)/hls/([^/]+)/([^/]+)$`)
-	reGWVideoSubs      = regexp.MustCompile(`(?i)^/Videos/([^/]+)/([^/]+)/Subtitles/(\d+)/[^/]+/Stream\.([a-z0-9]+)$`)
+	reGWVideoSubs      = regexp.MustCompile(`(?i)^/Videos/([^/]+)/([^/]+)/Subtitles/(\d+)/(?:[^/]+/)?Stream\.([a-z0-9]+)$`)
 	reGWVideoTrickplay = regexp.MustCompile(`(?i)^/Videos/([^/]+)/Trickplay/(\d+)/(\d+)\.jpg$`)
 	reGWMediaSegs      = regexp.MustCompile(`(?i)^/MediaSegments/([^/]+)$`)
 	reGWPlaylistItems  = regexp.MustCompile(`(?i)^/Playlists/([^/]+)/Items$`)
 	reGWCollectionItem = regexp.MustCompile(`(?i)^/Collections/([^/]+)/Items$`)
 )
 
-// handleGatewayPublic handles unauthenticated Jellyfin discovery & password login endpoints
-// (/jellyfin/System/Info/Public, /jellyfin/Users/AuthenticateByName, /jellyfin/Branding/Configuration)
-// so TV & phone Jellyfin clients (Wholphin, Swiftfin, Infuse) can connect directly to Pocket Watch.
+// normUUID strips dashes from 36-char Jellyfin UUIDs (jellyfin-sdk-kotlin / Wholphin)
+// so both hyphenated and 32-hex IDs resolve identically against our SQLite store.
+func normUUID(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-' {
+		return strings.ToLower(strings.ReplaceAll(id, "-", ""))
+	}
+	return id
+}
+
+func normQueryUUIDs(q url.Values) url.Values {
+	out := make(url.Values, len(q))
+	for k, vs := range q {
+		lk := strings.ToLower(k)
+		if lk == "parentid" || lk == "seriesid" || lk == "seasonid" || lk == "userid" || lk == "ids" || lk == "personids" || lk == "excludeitemids" {
+			nv := make([]string, len(vs))
+			for i, v := range vs {
+				parts := strings.Split(v, ",")
+				for j, p := range parts {
+					parts[j] = normUUID(p)
+				}
+				nv[i] = strings.Join(parts, ",")
+			}
+			out[k] = nv
+		} else {
+			out[k] = vs
+		}
+	}
+	return out
+}
+
+// handleGatewayPublic handles unauthenticated Jellyfin discovery, artwork images
+// (which Jellyfin Server serves [AllowAnonymous] for Android TV/Coil/Glide clients),
+// Quick Connect, and password login endpoints.
 func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, path string) bool {
 	ctx := r.Context()
+	// Jellyfin serves item artwork unauthenticated ([AllowAnonymous]); Android TV image
+	// loaders (Coil/Glide in Wholphin) fetch /Items/{id}/Images/{type} without an auth header.
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && s.nativeAvailable() {
+		if m := reGWItemsID.FindStringSubmatch(path); m != nil && strings.EqualFold(m[2], "Images") {
+			id := normUUID(m[1])
+			if !s.serveNativeImagePublic(w, r, id, m[3]) {
+				http.NotFound(w, r)
+			}
+			return true
+		}
+	}
 	if r.Method == http.MethodGet && strings.EqualFold(path, "/System/Info/Public") {
 		if !s.nativeAvailable() {
 			return false
@@ -284,7 +326,7 @@ func (s *Server) authenticateJellyfinLogin(ctx context.Context, ident, pw string
 // for Pocket Homelab iOS/Mac, Wholphin (Android TV), Infuse, Swiftfin, and *arr refreshes.
 func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *store.User, jc *jfConn, tok, path string) {
 	ctx := r.Context()
-	q := r.URL.Query()
+	q := normQueryUUIDs(r.URL.Query())
 	nb := jc.c
 
 	// ---- System info ----
@@ -375,16 +417,41 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		_, _ = w.Write(make([]byte, sz))
 		return
 	}
-	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Movies/Recommendations") || strings.EqualFold(path, "/Localization/Options") || strings.EqualFold(path, "/Plugins")) {
+	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Movies/Recommendations") || strings.EqualFold(path, "/Localization/Options") || strings.EqualFold(path, "/Plugins") || strings.EqualFold(path, "/ClientLog/Document")) {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
-	if r.Method == http.MethodGet && strings.HasSuffix(strings.ToLower(path), "/specialfeatures") || strings.HasSuffix(strings.ToLower(path), "/localtrailers") {
+	if r.Method == http.MethodPost && strings.EqualFold(path, "/ClientLog/Document") {
+		writeJSON(w, http.StatusOK, map[string]string{"FileName": "client.log"})
+		return
+	}
+	if r.Method == http.MethodGet && (strings.HasSuffix(strings.ToLower(path), "/specialfeatures") || strings.HasSuffix(strings.ToLower(path), "/localtrailers") || strings.HasSuffix(strings.ToLower(path), "/ancestors") || strings.HasSuffix(strings.ToLower(path), "/externalidinfos")) {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
-	if r.Method == http.MethodGet && (strings.HasSuffix(strings.ToLower(path), "/thememedia") || strings.HasSuffix(strings.ToLower(path), "/themesongs") || strings.HasSuffix(strings.ToLower(path), "/themevideos") || strings.HasSuffix(strings.ToLower(path), "/intros")) {
-		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
+	if r.Method == http.MethodGet && strings.HasSuffix(strings.ToLower(path), "/thememedia") {
+		empty := map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ThemeVideosResult":     empty,
+			"ThemeSongsResult":      empty,
+			"SoundtrackSongsResult": empty,
+		})
+		return
+	}
+	if r.Method == http.MethodGet && (strings.HasSuffix(strings.ToLower(path), "/themesongs") || strings.HasSuffix(strings.ToLower(path), "/themevideos") || strings.HasSuffix(strings.ToLower(path), "/intros")) {
+		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
+		return
+	}
+	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Items/Filters") || strings.EqualFold(path, "/Items/Filters2")) {
+		writeJSON(w, http.StatusOK, map[string]any{"Genres": []string{}, "Tags": []string{}, "OfficialRatings": []string{}, "Years": []int{}})
+		return
+	}
+	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Studios") || strings.EqualFold(path, "/Years") || strings.EqualFold(path, "/MusicGenres") || strings.EqualFold(path, "/Artists") || strings.EqualFold(path, "/Channels") || strings.EqualFold(path, "/LiveTv/Channels")) {
+		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
+		return
+	}
+	if r.Method == http.MethodGet && strings.EqualFold(path, "/LiveTv/Info") {
+		writeJSON(w, http.StatusOK, map[string]any{"Services": []any{}, "IsEnabled": false, "EnabledUsers": []string{}})
 		return
 	}
 
@@ -411,7 +478,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	}
 	if m := reGWUserItems.FindStringSubmatch(path); m != nil {
 		sub := strings.ToLower(m[2])
-		itemID := m[3]
+		itemID := normUUID(m[3])
 		tail := strings.ToLower(m[4])
 		switch sub {
 		case "views":
@@ -596,19 +663,20 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 
 	// ---- Shows/{id}/Seasons | Episodes ----
 	if m := reGWShows.FindStringSubmatch(path); m != nil && r.Method == http.MethodGet {
+		showID := normUUID(m[1])
 		if strings.EqualFold(m[2], "Seasons") {
-			res, _ := nb.Seasons(ctx, m[1])
+			res, _ := nb.Seasons(ctx, showID)
 			writeJSON(w, http.StatusOK, res)
 			return
 		}
-		res, _ := nb.Episodes(ctx, m[1], q.Get("SeasonId"))
+		res, _ := nb.Episodes(ctx, showID, q.Get("SeasonId"))
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
 
 	// ---- Items/{id}, Images, Similar, PlaybackInfo ----
 	if m := reGWItemsID.FindStringSubmatch(path); m != nil {
-		id, action, subType := m[1], strings.ToLower(m[2]), m[3]
+		id, action, subType := normUUID(m[1]), strings.ToLower(m[2]), m[3]
 		switch action {
 		case "":
 			if r.Method == http.MethodGet {
@@ -666,7 +734,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 
 	// ---- Video stream / HLS / Subtitles ----
 	if m := reGWVideoStream.FindStringSubmatch(path); m != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		if err := s.native.ServeDirectStream(w, r, m[1]); err != nil {
+		if err := s.native.ServeDirectStream(w, r, normUUID(m[1])); err != nil {
 			http.NotFound(w, r)
 		}
 		return
@@ -677,7 +745,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	}
 	if m := reGWVideoSubs.FindStringSubmatch(path); m != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		idx, _ := strconv.Atoi(m[3])
-		if err := s.native.ServeSubtitle(w, r, m[1], idx, m[4]); err != nil {
+		if err := s.native.ServeSubtitle(w, r, normUUID(m[1]), idx, m[4]); err != nil {
 			http.NotFound(w, r)
 		}
 		return
@@ -685,13 +753,13 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	if m := reGWVideoTrickplay.FindStringSubmatch(path); m != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		wd, _ := strconv.Atoi(m[2])
 		tile, _ := strconv.Atoi(m[3])
-		if !s.native.ServeTrickplay(w, r, m[1], wd, tile) {
+		if !s.native.ServeTrickplay(w, r, normUUID(m[1]), wd, tile) {
 			http.NotFound(w, r)
 		}
 		return
 	}
 	if m := reGWMediaSegs.FindStringSubmatch(path); m != nil && r.Method == http.MethodGet {
-		segs, _ := nb.Segments(ctx, m[1])
+		segs, _ := nb.Segments(ctx, normUUID(m[1]))
 		writeJSON(w, http.StatusOK, map[string]any{"Items": nz(segs), "TotalRecordCount": len(segs), "StartIndex": 0})
 		return
 	}
@@ -724,7 +792,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 	if m := reGWPlaylistItems.FindStringSubmatch(path); m != nil {
-		pid := m[1]
+		pid := normUUID(m[1])
 		switch r.Method {
 		case http.MethodGet:
 			raw, err := s.store.NativePlaylistItems(ctx, u.ID, pid)
@@ -737,13 +805,13 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 			return
 		case http.MethodPost:
 			for _, id := range splitCSV(q.Get("ids")) {
-				_ = s.store.AddNativePlaylistItem(ctx, u.ID, pid, id)
+				_ = s.store.AddNativePlaylistItem(ctx, u.ID, pid, normUUID(id))
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		case http.MethodDelete:
 			for _, id := range splitCSV(q.Get("entryIds")) {
-				_ = s.store.RemoveNativePlaylistItem(ctx, u.ID, pid, id)
+				_ = s.store.RemoveNativePlaylistItem(ctx, u.ID, pid, normUUID(id))
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -761,23 +829,23 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 			return
 		}
 		for _, id := range splitCSV(q.Get("ids")) {
-			_ = s.store.AddNativeCollectionItem(ctx, c.ID, id)
+			_ = s.store.AddNativeCollectionItem(ctx, c.ID, normUUID(id))
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"Id": c.ID})
 		return
 	}
 	if m := reGWCollectionItem.FindStringSubmatch(path); m != nil {
-		cid := m[1]
+		cid := normUUID(m[1])
 		switch r.Method {
 		case http.MethodPost:
 			for _, id := range splitCSV(q.Get("ids")) {
-				_ = s.store.AddNativeCollectionItem(ctx, cid, id)
+				_ = s.store.AddNativeCollectionItem(ctx, cid, normUUID(id))
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		case http.MethodDelete:
 			for _, id := range splitCSV(q.Get("ids")) {
-				_ = s.store.RemoveNativeCollectionItem(ctx, cid, id)
+				_ = s.store.RemoveNativeCollectionItem(ctx, cid, normUUID(id))
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -786,12 +854,13 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 
 	// ---- Played / Favorite / UserData ----
 	if m := reGWUserPlayed.FindStringSubmatch(path); m != nil {
+		itemID := normUUID(m[2])
 		if strings.EqualFold(m[1], "UserPlayedItems") {
-			_ = nb.SetPlayed(ctx, m[2], r.Method == http.MethodPost)
+			_ = nb.SetPlayed(ctx, itemID, r.Method == http.MethodPost)
 		} else {
-			_ = nb.SetFavorite(ctx, m[2], r.Method == http.MethodPost)
+			_ = nb.SetFavorite(ctx, itemID, r.Method == http.MethodPost)
 		}
-		if it, err := nb.Item(ctx, m[2]); err == nil && it.UserData != nil {
+		if it, err := nb.Item(ctx, itemID); err == nil && it.UserData != nil {
 			writeJSON(w, http.StatusOK, it.UserData)
 			return
 		}
@@ -801,7 +870,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	if m := reGWUserData.FindStringSubmatch(path); m != nil && r.Method == http.MethodPost {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		_ = nb.SaveUserData(ctx, m[1], body)
+		_ = nb.SaveUserData(ctx, normUUID(m[1]), body)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -811,6 +880,9 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	if strings.HasPrefix(low, "/sessions/playing") && r.Method == http.MethodPost {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if rawID, _ := body["ItemId"].(string); rawID != "" {
+			body["ItemId"] = normUUID(rawID)
+		}
 		kind := ""
 		switch low {
 		case "/sessions/playing/progress":
@@ -847,6 +919,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 
+	s.log.Warn("native gateway unsupported endpoint", "method", r.Method, "path", path, "query", r.URL.RawQuery)
 	gatewayError(w, http.StatusNotFound, "unsupported endpoint on built-in Pocket library")
 }
 
@@ -864,12 +937,19 @@ func (s *Server) writeNativeViews(w http.ResponseWriter, r *http.Request, uid in
 	writeJSON(w, http.StatusOK, jellyfin.Items{Items: items, TotalRecordCount: len(items), StartIndex: 0})
 }
 
-func (s *Server) serveNativeImageOrGroup(w http.ResponseWriter, r *http.Request, uid int64, id, imgType string) bool {
+func (s *Server) serveNativeImagePublic(w http.ResponseWriter, r *http.Request, id, imgType string) bool {
 	if s.native.ServeImage(w, r, id, imgType) {
 		return true
 	}
 	if c, err := s.store.GetNativeCollection(r.Context(), id); err == nil && c.FirstItemID != "" {
 		return s.native.ServeImage(w, r, c.FirstItemID, imgType)
+	}
+	return false
+}
+
+func (s *Server) serveNativeImageOrGroup(w http.ResponseWriter, r *http.Request, uid int64, id, imgType string) bool {
+	if s.serveNativeImagePublic(w, r, id, imgType) {
+		return true
 	}
 	if p, err := s.store.GetNativePlaylist(r.Context(), uid, id); err == nil && p.FirstItemID != "" {
 		return s.native.ServeImage(w, r, p.FirstItemID, imgType)
