@@ -48,6 +48,7 @@ export default function Play() {
   const lastReport = useRef(0)
   const started = useRef(false)
   const triedTranscode = useRef(false)
+  const lastReconnect = useRef(0)
   const skipped = useRef<Set<number>>(new Set())
   const t0 = Number(new URLSearchParams(loc.search).get('t') ?? '-1')
 
@@ -80,10 +81,16 @@ export default function Play() {
     v.removeAttribute('src')
     const caps = detectCaps()
     if (p.hls && !caps.native_hls && Hls.isSupported()) {
-      const h = new Hls({ startPosition: start, maxBufferLength: 40, maxMaxBufferLength: 120, backBufferLength: 60, xhrSetup: x => { x.withCredentials = true } })
+      const h = new Hls({ startPosition: start, maxBufferLength: 40, maxMaxBufferLength: 120, backBufferLength: 60, fragLoadingTimeOut: 30000, xhrSetup: x => { x.withCredentials = true } })
       h.on(Hls.Events.ERROR, (_e, data) => {
         if (!data.fatal) return
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) { h.recoverMediaError(); return }
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && Date.now() - lastReconnect.current > 15000) {
+          lastReconnect.current = Date.now()
+          const resumeAt = v.currentTime > 0 ? v.currentTime : start
+          open({ start: resumeAt, audio: p.audio_index, subtitle: p.burned ? p.subtitle_index : undefined })
+          return
+        }
         setErr(`Playback failed: ${data.details}`)
       })
       h.loadSource(p.url)

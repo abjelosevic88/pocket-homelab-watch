@@ -562,13 +562,13 @@ func (e *Engine) StopTranscode(playSessionID string) {
 	}
 }
 
-// SweepTranscodes stops idle transcode sessions (no segment requested for 2 minutes).
+// SweepTranscodes stops idle transcode sessions (no segment requested for 15 minutes).
 func (e *Engine) SweepTranscodes() {
 	e.tcMu.Lock()
 	var stale []*TranscodeSession
 	for id, ts := range e.transcodes {
 		ts.mu.Lock()
-		idle := time.Since(ts.lastAccess) > 2*time.Minute
+		idle := time.Since(ts.lastAccess) > 15*time.Minute
 		ts.mu.Unlock()
 		if idle {
 			stale = append(stale, ts)
@@ -727,7 +727,16 @@ func (e *Engine) EnsureSegment(ctx context.Context, ts *TranscodeSession, idx in
 			ts.mu.Unlock()
 			return "", context.Canceled
 		}
-		if ts.cmd != nil && ts.cmd.ProcessState != nil && !ts.cmd.ProcessState.Success() {
+		if ts.cmd != nil && ts.cmd.ProcessState != nil {
+			if ts.cmd.ProcessState.Success() {
+				// FFmpeg finished cleanly; if the target still doesn't exist, we reached EOF.
+				if fi, err := os.Stat(target); err == nil && fi.Size() > 0 {
+					ts.mu.Unlock()
+					return target, nil
+				}
+				ts.mu.Unlock()
+				return "", os.ErrNotExist
+			}
 			if !ts.hwFailed && !ts.plan.VideoCopy {
 				ts.hwFailed = true
 				e.log.Warn("hardware transcode failed, falling back to software libx264", "item", ts.plan.ItemID, "seg", idx)
