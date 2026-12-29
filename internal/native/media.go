@@ -468,7 +468,9 @@ func (e *Engine) ensureExtractedSub(ctx context.Context, itemID, videoPath strin
 		return "", err
 	}
 
-	tctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	// Detach extraction timeout from the HTTP request context so a client retry
+	// doesn't kill an in-progress FFmpeg demux right before it finishes caching.
+	tctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	// External .ass/.ssa conversion (single input).

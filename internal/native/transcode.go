@@ -412,7 +412,12 @@ func (e *Engine) DecidePlayback(it *store.NativeItem, rawBody map[string]any) (*
 		ms.TranscodingContainer = "ts"
 	}
 
-	// Populate DeliveryUrl & required enum defaults so Jellyfin Kotlin SDK (Wholphin) deserializes cleanly.
+	// Populate DeliveryMethod & DeliveryUrl matching real Jellyfin Server:
+	// - On DirectPlay (e.g. Wholphin / Android TV / MPV): embedded MKV/MP4 subtitles use
+	//   DeliveryMethod="Embed" (decoded straight from the container in 0 ms, zero FFmpeg!)
+	//   while external sidecar files (.srt/.ass/.vtt) use DeliveryMethod="External" with
+	//   a matching extension so ExoPlayer's MIME type matches the bytes and serves in ~1 ms.
+	// - On HLS transcoding (web browsers): all text tracks use External WebVTT.
 	for i := range ms.MediaStreams {
 		st := &ms.MediaStreams[i]
 		if st.VideoRange == "" {
@@ -427,10 +432,28 @@ func (e *Engine) DecidePlayback(it *store.NativeItem, rawBody map[string]any) (*
 		if st.Type == "Subtitle" {
 			if st.IsTextSubtitleStream {
 				st.SupportsExternalStream = true
-				st.DeliveryMethod = "External"
-				st.DeliveryURL = fmt.Sprintf("/Videos/%s/%s/Subtitles/%d/0/Stream.vtt", it.ID, it.ID, st.Index)
+				if canDirect && !st.IsExternal {
+					st.DeliveryMethod = "Embed"
+					st.DeliveryURL = ""
+				} else {
+					st.DeliveryMethod = "External"
+					ext := "vtt"
+					if canDirect && st.IsExternal {
+						switch strings.ToLower(st.Codec) {
+						case "subrip", "srt":
+							ext = "srt"
+						case "ass":
+							ext = "ass"
+						case "ssa":
+							ext = "ssa"
+						}
+					}
+					st.DeliveryURL = fmt.Sprintf("/Videos/%s/%s/Subtitles/%d/0/Stream.%s", it.ID, it.ID, st.Index, ext)
+				}
 			} else if st.Index == burnSub {
 				st.DeliveryMethod = "Encode"
+			} else if canDirect && !st.IsExternal {
+				st.DeliveryMethod = "Embed"
 			}
 		}
 	}
