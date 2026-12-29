@@ -333,7 +333,7 @@ func (s *Server) janitor(ctx context.Context) {
 	}
 }
 
-// scanNativeSoon triggers a background library scan if one is not already running.
+// scanNativeSoon triggers a background library scan (followed by gentle Trickplay & Intro analysis).
 func (s *Server) scanNativeSoon() {
 	if s.native == nil {
 		return
@@ -341,7 +341,19 @@ func (s *Server) scanNativeSoon() {
 	s.job("native-scan", func(ctx context.Context) {
 		if _, err := s.native.Scan(ctx); err != nil {
 			s.log.Warn("native scan failed", "err", err)
+			return
 		}
+		s.analyzeNativeSoon()
+	})
+}
+
+// analyzeNativeSoon runs background Intro/Credits detection and Trickplay generation.
+func (s *Server) analyzeNativeSoon() {
+	if s.native == nil {
+		return
+	}
+	s.job("native-analyze", func(ctx context.Context) {
+		s.native.Analyze(ctx)
 	})
 }
 

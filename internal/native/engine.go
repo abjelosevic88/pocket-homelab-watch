@@ -42,6 +42,7 @@ type Engine struct {
 	dataDir      string
 	artDir       string
 	subsDir      string
+	trickplayDir string
 	transcodeDir string
 	ffmpegBin    string
 	ffprobeBin   string
@@ -55,6 +56,10 @@ type Engine struct {
 	scanning bool
 	lastScan string
 	lastErr  string
+
+	analyzeMu  sync.Mutex
+	analyzing  bool
+	analyzeMsg string
 
 	subMu    sync.Mutex
 	subLocks map[string]*sync.Mutex
@@ -71,12 +76,14 @@ func New(st *store.Store, opts Options) *Engine {
 	}
 	artDir := filepath.Join(opts.DataDir, "native-art")
 	subsDir := filepath.Join(opts.DataDir, "native-subs")
+	tpDir := filepath.Join(opts.DataDir, "native-trickplay")
 	tcDir := opts.TranscodeDir
 	if tcDir == "" {
 		tcDir = filepath.Join(opts.DataDir, "transcode")
 	}
 	_ = os.MkdirAll(artDir, 0o755)
 	_ = os.MkdirAll(subsDir, 0o755)
+	_ = os.MkdirAll(tpDir, 0o755)
 	_ = os.RemoveAll(tcDir) // clean stale transcode dirs from previous runs
 	_ = os.MkdirAll(tcDir, 0o755)
 
@@ -88,6 +95,7 @@ func New(st *store.Store, opts Options) *Engine {
 		dataDir:      opts.DataDir,
 		artDir:       artDir,
 		subsDir:      subsDir,
+		trickplayDir: tpDir,
 		transcodeDir: tcDir,
 		ffmpegBin:    findBinary(opts.FFmpegPath, "/usr/lib/jellyfin-ffmpeg/ffmpeg", "ffmpeg"),
 		ffprobeBin:   findBinary(opts.FFprobePath, "/usr/lib/jellyfin-ffmpeg/ffprobe", "ffprobe"),
@@ -161,6 +169,119 @@ func (e *Engine) Status() (scanning bool, lastScan, lastErr string) {
 	e.scanMu.Lock()
 	defer e.scanMu.Unlock()
 	return e.scanning, e.lastScan, e.lastErr
+}
+
+// AnalyzeStatus reports background Trickplay + Intro/Credits analysis progress.
+func (e *Engine) AnalyzeStatus(ctx context.Context) map[string]any {
+	e.analyzeMu.Lock()
+	running, msg := e.analyzing, e.analyzeMsg
+	e.analyzeMu.Unlock()
+	intros, outros := e.store.NativeSegmentStats(ctx)
+	return map[string]any{
+		"running":         running,
+		"message":         msg,
+		"trickplay_ready": e.TrickplayCount(),
+		"intros_detected": intros,
+		"outros_detected": outros,
+	}
+}
+
+// Analyze runs gentle background Intro/Credits detection and Trickplay generation for items that don't have them yet.
+func (e *Engine) Analyze(ctx context.Context) {
+	if e.ffmpegBin == "" {
+		return
+	}
+	e.analyzeMu.Lock()
+	if e.analyzing {
+		e.analyzeMu.Unlock()
+		return
+	}
+	e.analyzing = true
+	e.analyzeMsg = "Detecting TV intros and credits…"
+	e.analyzeMu.Unlock()
+	defer func() {
+		e.analyzeMu.Lock()
+		e.analyzing = false
+		e.analyzeMsg = ""
+		e.analyzeMu.Unlock()
+	}()
+
+	all, err := e.store.AllNativeMedia(ctx)
+	if err != nil {
+		return
+	}
+	// 1. Save chapter-based segments and NFO <set> collections for all items first (instant).
+	bySeason := map[string][]store.NativeItem{}
+	var playables []store.NativeItem
+	for _, it := range all {
+		if it.Type == "Movie" && it.Path != "" {
+			dir := filepath.Dir(it.Path)
+			stem := strings.TrimSuffix(filepath.Base(it.Path), filepath.Ext(it.Path))
+			for _, nfo := range []string{filepath.Join(dir, stem+".nfo"), filepath.Join(dir, "movie.nfo")} {
+				if m, err := ParseNFO(nfo); err == nil && m.SetName != "" {
+					_ = e.store.EnsureAutoCollection(ctx, m.SetName, m.SetOverview, it.ID)
+					break
+				}
+			}
+		}
+		if it.Type == "Movie" || it.Type == "Episode" {
+			e.SaveChapterSegments(ctx, &it)
+			playables = append(playables, it)
+		}
+		if it.Type == "Episode" && it.SeasonID != "" {
+			bySeason[it.SeasonID] = append(bySeason[it.SeasonID], it)
+		}
+	}
+
+	// 2. Audio-fingerprint intro detection per TV season.
+	introsFound := 0
+	for _, eps := range bySeason {
+		if ctx.Err() != nil {
+			return
+		}
+		introsFound += e.DetectSeasonIntros(ctx, eps)
+	}
+	if introsFound > 0 {
+		e.log.Info("auto-detected TV intros", "count", introsFound)
+	}
+
+	// 3. Credits black-frame detection for TV episodes without chapter Outro.
+	for _, it := range playables {
+		if ctx.Err() != nil {
+			return
+		}
+		if it.Type == "Episode" {
+			e.DetectCreditsBlack(ctx, it)
+		}
+	}
+
+	// 4. Generate Trickplay seek thumbnails (movies first, then episodes, skipping already generated).
+	sort.SliceStable(playables, func(i, j int) bool {
+		if playables[i].Type != playables[j].Type {
+			return playables[i].Type == "Movie"
+		}
+		return playables[i].DateCreated > playables[j].DateCreated
+	})
+	e.analyzeMu.Lock()
+	e.analyzeMsg = "Generating seek preview thumbnails…"
+	e.analyzeMu.Unlock()
+	gen := 0
+	for _, it := range playables {
+		if ctx.Err() != nil {
+			return
+		}
+		if e.HasTrickplay(it.ID, it.ModTime) {
+			continue
+		}
+		if err := e.GenerateTrickplay(ctx, it); err != nil {
+			e.log.Debug("trickplay generation skipped", "item", it.Name, "err", err)
+		} else {
+			gen++
+		}
+	}
+	if gen > 0 {
+		e.log.Info("trickplay thumbnails generated", "count", gen)
+	}
 }
 
 // ScanReport summarises a scan run.
@@ -315,10 +436,14 @@ func (e *Engine) scanMoviesRoot(ctx context.Context, sourceID, root string, exis
 			}
 		}
 
-		it, people := e.buildMovieItem(ctx, sourceID, id, p, rel, info, tmdb)
+		it, people, setName, setOverview := e.buildMovieItem(ctx, sourceID, id, p, rel, info, tmdb)
 		if err := e.store.UpsertNativeItem(ctx, it); err != nil {
 			e.log.Warn("upsert movie", "path", p, "err", err)
 			continue
+		}
+		e.SaveChapterSegments(ctx, it)
+		if setName != "" {
+			_ = e.store.EnsureAutoCollection(ctx, setName, setOverview, it.ID)
 		}
 		if len(people) > 0 {
 			_ = e.store.ReplaceNativeItemPeople(ctx, it.ID, people)
@@ -327,7 +452,7 @@ func (e *Engine) scanMoviesRoot(ctx context.Context, sourceID, root string, exis
 	return count, nil
 }
 
-func (e *Engine) buildMovieItem(ctx context.Context, sourceID, id, path, rel string, info os.FileInfo, tmdb *tmdbClient) (*store.NativeItem, []store.NativePerson) {
+func (e *Engine) buildMovieItem(ctx context.Context, sourceID, id, path, rel string, info os.FileInfo, tmdb *tmdbClient) (*store.NativeItem, []store.NativePerson, string, string) {
 	dir := filepath.Dir(path)
 	// Prefer parent folder name when movie lives in its own folder ("Movie (2024)/file.mkv").
 	nameHint := filepath.Base(path)
@@ -354,12 +479,14 @@ func (e *Engine) buildMovieItem(ctx context.Context, sourceID, id, path, rel str
 	}
 
 	var people []store.NativePerson
+	var setName, setOverview string
 	// 1. Check NFO (<stem>.nfo or movie.nfo)
 	stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	for _, nfo := range []string{filepath.Join(dir, stem+".nfo"), filepath.Join(dir, "movie.nfo")} {
 		if m, err := ParseNFO(nfo); err == nil {
 			applyNFO(it, m)
 			people = m.People
+			setName, setOverview = m.SetName, m.SetOverview
 			break
 		}
 	}
@@ -392,7 +519,7 @@ func (e *Engine) buildMovieItem(ctx context.Context, sourceID, id, path, rel str
 	}
 
 	it.ImageTag = imageTagFor(it.PosterPath, it.BackdropPath, it.ThumbPath, it.LogoPath)
-	return it, people
+	return it, people, setName, setOverview
 }
 
 func (e *Engine) scanShowsRoot(ctx context.Context, sourceID, root string, existing map[string]store.NativeFileStat, keep map[string]bool, tmdb *tmdbClient) (int, error) {
@@ -490,6 +617,8 @@ func (e *Engine) scanShowsRoot(ctx context.Context, sourceID, root string, exist
 			epItem := e.buildEpisodeItem(ctx, sourceID, epID, seriesItem, seasonID, sNum, eNum, eEnd, epTitle, p, rel, info, tmdb)
 			if err := e.store.UpsertNativeItem(ctx, epItem); err != nil {
 				e.log.Warn("upsert episode", "path", p, "err", err)
+			} else {
+				e.SaveChapterSegments(ctx, epItem)
 			}
 		}
 

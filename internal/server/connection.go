@@ -265,6 +265,7 @@ func (s *Server) handleConnection(w http.ResponseWriter, r *http.Request) {
 	if s.native != nil {
 		scanning, lastScan, lastErr := s.native.Status()
 		out["native_scan"] = map[string]any{"scanning": scanning, "last_scan": lastScan, "error": lastErr}
+		out["native_analyze"] = s.native.AnalyzeStatus(ctx)
 		out["hwaccel"] = s.native.HWStatus()
 	}
 	if s.bundledOn() && u.Role == "admin" {

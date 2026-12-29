@@ -798,6 +798,14 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		if m := reGWVideoTrickplay.FindStringSubmatch(path); m != nil {
+			wd, _ := strconv.Atoi(m[2])
+			tile, _ := strconv.Atoi(m[3])
+			if !s.native.ServeTrickplay(w, r, m[1], wd, tile) {
+				http.NotFound(w, r)
+			}
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}

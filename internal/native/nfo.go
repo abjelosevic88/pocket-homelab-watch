@@ -29,6 +29,8 @@ type NFOMeta struct {
 	TMDBID          string
 	IMDBID          string
 	TVDBID          string
+	SetName         string
+	SetOverview     string
 	Season          *int
 	Episode         *int
 	People          []store.NativePerson
@@ -58,7 +60,11 @@ type xmlNFO struct {
 	ID            string   `xml:"id"`
 	Season        string   `xml:"season"`
 	Episode       string   `xml:"episode"`
-	UniqueIDs     []struct {
+	Set           struct {
+		Name     string `xml:"name"`
+		Overview string `xml:"overview"`
+	} `xml:"set"`
+	UniqueIDs []struct {
 		Type  string `xml:"type,attr"`
 		Value string `xml:",chardata"`
 	} `xml:"uniqueid"`
@@ -154,6 +160,8 @@ func ParseNFO(path string) (*NFOMeta, error) {
 	if m.IMDBID == "" && strings.HasPrefix(strings.TrimSpace(raw.ID), "tt") {
 		m.IMDBID = strings.TrimSpace(raw.ID)
 	}
+	m.SetName = strings.TrimSpace(raw.Set.Name)
+	m.SetOverview = strings.TrimSpace(raw.Set.Overview)
 	if s, err := strconv.Atoi(strings.TrimSpace(raw.Season)); err == nil {
 		m.Season = &s
 	}

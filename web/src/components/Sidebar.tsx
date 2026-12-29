@@ -15,10 +15,12 @@ export function Sidebar({ onCreate, onNavigate }: { onCreate: (k: CreateKind) =>
   const LIBRARY: NavItem[] = [
     { to: '/films', label: 'Films', icon: 'film' },
     { to: '/shows', label: 'Shows', icon: 'tv' },
+    { to: '/collections', label: 'Collections', icon: 'layers' },
     ...(settings?.leaving ? [{ to: '/leaving', label: 'Leaving soon', icon: 'hourglass' }] : []),
   ]
   const YOURS: NavItem[] = [
     { to: '/watchlist', label: 'Watchlist', icon: 'bookmark' },
+    { to: '/playlists', label: 'Playlists', icon: 'list' },
     { to: '/history', label: 'History', icon: 'history' },
     { to: '/stats', label: 'Stats', icon: 'bar' },
   ]

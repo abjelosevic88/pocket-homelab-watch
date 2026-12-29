@@ -506,7 +506,7 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if jc.native {
-		if !s.native.ServeImage(w, r, id, typ) {
+		if !s.serveNativeImageOrGroup(w, r, actorID(r.Context()), id, typ) {
 			http.NotFound(w, r)
 		}
 		return

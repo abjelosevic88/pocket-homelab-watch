@@ -11,6 +11,7 @@ import { Img, NotConnected, PosterCard, Progress, Shelf } from '../components/ca
 import { useCrumb } from '../components/Layout'
 import { Loading, MenuButton, errMsg, useToast } from '../components/ui'
 import { RemoveDialog } from '../components/Cleanup'
+import { AddToGroupModal } from './Collections'
 import { leavesIn } from './Browse'
 
 interface Detail { title: Title; seasons?: Title[]; episodes?: Title[]; next?: Title; similar?: Title[]; titles?: Title[]; watchlist_id?: number; leaving?: { reason: string; remove_on: string; manual: boolean; size: number }; can_keep?: boolean }
@@ -34,6 +35,7 @@ function TitleView({ d, reload, setD }: { d: Detail; reload: () => void; setD: (
   const navigate = useNavigate()
   const { settings, user } = useApp()
   const [removing, setRemoving] = useState(false)
+  const [addGroup, setAddGroup] = useState<'collections' | 'playlists' | null>(null)
   const admin = user?.role === 'admin'
   const keep = async () => {
     try { await api.post(`${V1}/leaving/${t.id}/keep`); toast('Kept: it stays in the library'); reload() } catch (e) { toast(errMsg(e), 'err') }
@@ -86,6 +88,10 @@ function TitleView({ d, reload, setD }: { d: Detail; reload: () => void; setD: (
             {(t.type === 'movie' || t.type === 'series') && <button type="button" className={`btn lg icon-only ${d.watchlist_id ? 'on' : ''}`} title={d.watchlist_id ? 'On your watchlist' : 'Add to your watchlist'} aria-label="Watchlist" onClick={watchlist}><Icon name={d.watchlist_id ? 'bookmark-filled' : 'bookmark-plus'} size={17} /></button>}
             <button type="button" className={`btn lg icon-only ${t.favorite ? 'on fav' : ''}`} title={t.favorite ? 'A favourite' : 'Make it a favourite'} aria-label="Favourite" onClick={fav}><Icon name={t.favorite ? 'heart-filled' : 'heart'} size={17} /></button>
             <MenuButton label="More" className="btn lg icon-only" items={() => [
+              ...(t.type === 'movie' || t.type === 'series' || t.type === 'episode' ? [
+                { label: 'Add to collection…', icon: 'layers', onSelect: () => setAddGroup('collections') },
+                { label: 'Add to playlist…', icon: 'list', onSelect: () => setAddGroup('playlists') },
+              ] : []),
               ...(t.trailer ? [{ label: 'Watch the trailer', icon: 'video', onSelect: () => window.open(t.trailer, '_blank') }] : []),
               ...(jf ? [{ label: 'Open in Jellyfin', icon: 'external', onSelect: () => window.open(`${jf}/web/#/details?id=${t.id}`, '_blank') }] : []),
               ...(t.imdb ? [{ label: 'IMDb', icon: 'external', onSelect: () => window.open(`https://www.imdb.com/title/${t.imdb}/`, '_blank') }] : []),
@@ -123,6 +129,7 @@ function TitleView({ d, reload, setD }: { d: Detail; reload: () => void; setD: (
         </Shelf>
       )}
       {d.similar && d.similar.length > 0 && <Shelf title="More like this">{d.similar.map(s => <PosterCard key={s.id} t={s} />)}</Shelf>}
+      {addGroup && <AddToGroupModal kind={addGroup} itemId={t.id} itemName={t.name} onClose={() => setAddGroup(null)} />}
       {removing && <RemoveDialog id={t.id} name={t.type === 'season' && t.series_name ? `${t.series_name} · ${t.name}` : t.name} defaultDays={settings?.cleanup_manual_days || 7} onClose={() => setRemoving(false)}
         onDone={removed => { setRemoving(false); if (removed) navigate(t.type === 'season' && t.series_id ? `/title/${t.series_id}` : t.type === 'movie' ? '/films' : '/shows'); else reload() }} />}
     </div>

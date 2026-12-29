@@ -192,6 +192,13 @@ func (b *nativeBackend) Item(ctx context.Context, id string) (*jellyfin.Item, er
 		res := b.toJFItem(*it, ud, series, epBySeries, epBySeason, unpBySeries, unpBySeason, seasonCounts, people, true)
 		return &res, nil
 	}
+	// Check Collection (BoxSet) or Playlist (per-user).
+	if c, cerr := b.s.store.GetNativeCollection(ctx, id); cerr == nil {
+		return b.collectionToJF(*c), nil
+	}
+	if p, perr := b.s.store.GetNativePlaylist(ctx, b.u.ID, id); perr == nil {
+		return b.playlistToJF(*p), nil
+	}
 	// Could be a Person ID!
 	if p, perr := b.s.store.GetNativePerson(ctx, id); perr == nil {
 		res := jellyfin.Item{
@@ -210,8 +217,41 @@ func (b *nativeBackend) Item(ctx context.Context, id string) (*jellyfin.Item, er
 }
 
 func (b *nativeBackend) Items(ctx context.Context, q url.Values) (*jellyfin.Items, error) {
-	// Person search shortcut
+	// Person / BoxSet / Playlist collection shortcuts
 	typesCSV := q.Get("IncludeItemTypes")
+	parentID := strings.TrimSpace(q.Get("ParentId"))
+	if strings.EqualFold(typesCSV, "BoxSet") || parentID == nativeCollectionsViewID {
+		cols, err := b.s.store.ListNativeCollections(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]jellyfin.Item, 0, len(cols))
+		for _, c := range cols {
+			out = append(out, *b.collectionToJF(c))
+		}
+		return &jellyfin.Items{Items: out, TotalRecordCount: len(out)}, nil
+	}
+	if strings.EqualFold(typesCSV, "Playlist") || parentID == nativePlaylistsViewID {
+		pls, err := b.s.store.ListNativePlaylists(ctx, b.u.ID)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]jellyfin.Item, 0, len(pls))
+		for _, p := range pls {
+			out = append(out, *b.playlistToJF(p))
+		}
+		return &jellyfin.Items{Items: out, TotalRecordCount: len(out)}, nil
+	}
+	if parentID != "" && parentID != nativeMoviesViewID && parentID != nativeShowsViewID {
+		if _, cerr := b.s.store.GetNativeCollection(ctx, parentID); cerr == nil {
+			raw, _ := b.s.store.NativeCollectionItems(ctx, parentID)
+			return b.wrapItems(ctx, raw), nil
+		}
+		if _, perr := b.s.store.GetNativePlaylist(ctx, b.u.ID, parentID); perr == nil {
+			raw, _ := b.s.store.NativePlaylistItems(ctx, b.u.ID, parentID)
+			return b.wrapItems(ctx, raw), nil
+		}
+	}
 	if strings.EqualFold(typesCSV, "Person") {
 		term := strings.TrimSpace(q.Get("SearchTerm"))
 		lim, _ := strconv.Atoi(q.Get("Limit"))
@@ -258,7 +298,6 @@ func (b *nativeBackend) Items(ctx context.Context, q url.Values) (*jellyfin.Item
 	searchTerm := strings.ToLower(strings.TrimSpace(q.Get("SearchTerm")))
 	startsWith := strings.ToLower(q.Get("NameStartsWith"))
 	lessThan := strings.ToLower(q.Get("NameLessThan"))
-	parentID := strings.TrimSpace(q.Get("ParentId"))
 
 	udMap := b.s.store.AllNativeUserData(ctx, b.u.ID)
 	epBySeries, epBySeason := b.s.store.NativeEpisodeCounts(ctx)
@@ -740,8 +779,15 @@ func (b *nativeBackend) StopEncoding(ctx context.Context, playSessionID string) 
 	return nil
 }
 
-// Segments detects intro/outro markers from chapter names (e.g. "Intro", "Opening", "Credits", "Outro").
+// Segments returns persisted auto-detected (audio fingerprint / black-frame) and chapter segments.
 func (b *nativeBackend) Segments(ctx context.Context, id string) ([]jellyfin.Segment, error) {
+	if rows, err := b.s.store.NativeSegments(ctx, id); err == nil && len(rows) > 0 {
+		out := make([]jellyfin.Segment, 0, len(rows))
+		for _, sg := range rows {
+			out = append(out, jellyfin.Segment{Type: sg.Type, StartTicks: sg.StartTicks, EndTicks: sg.EndTicks})
+		}
+		return out, nil
+	}
 	it, err := b.s.store.GetNativeItem(ctx, id)
 	if err != nil || it.ChaptersJSON == "" || it.ChaptersJSON == "[]" {
 		return nil, nil
@@ -995,6 +1041,9 @@ func (b *nativeBackend) toJFItem(
 		}
 	}
 	if full {
+		if b.s.native != nil && (it.Type == "Movie" || it.Type == "Episode") {
+			jf.Trickplay = b.s.native.TrickplayInfo(it.ID)
+		}
 		if it.ChaptersJSON != "" && it.ChaptersJSON != "[]" {
 			_ = json.Unmarshal([]byte(it.ChaptersJSON), &jf.Chapters)
 		}
@@ -1007,6 +1056,48 @@ func (b *nativeBackend) toJFItem(
 		}
 	}
 	return jf
+}
+
+func (b *nativeBackend) collectionToJF(c store.NativeCollection) *jellyfin.Item {
+	it := &jellyfin.Item{
+		ID:                      c.ID,
+		Name:                    c.Name,
+		SortName:                c.SortName,
+		Type:                    "BoxSet",
+		IsFolder:                true,
+		Overview:                c.Overview,
+		ChildCount:              c.ItemCount,
+		RecursiveItemCount:      c.ItemCount,
+		DateCreated:             c.CreatedAt,
+		PrimaryImageAspectRatio: 0.6667,
+		ImageTags:               map[string]string{},
+	}
+	if c.FirstItemID != "" {
+		it.ImageTags["Primary"] = "1"
+		it.BackdropImageTags = []string{"1"}
+	}
+	return it
+}
+
+func (b *nativeBackend) playlistToJF(p store.NativePlaylist) *jellyfin.Item {
+	it := &jellyfin.Item{
+		ID:                      p.ID,
+		Name:                    p.Name,
+		SortName:                store.SortTitle(p.Name),
+		Type:                    "Playlist",
+		IsFolder:                true,
+		Overview:                p.Overview,
+		ChildCount:              p.ItemCount,
+		RecursiveItemCount:      p.ItemCount,
+		DateCreated:             p.CreatedAt,
+		PrimaryImageAspectRatio: 0.6667,
+		ImageTags:               map[string]string{},
+	}
+	if p.FirstItemID != "" {
+		it.ImageTags["Primary"] = "1"
+		it.BackdropImageTags = []string{"1"}
+	}
+	return it
 }
 
 func sortItems(items []jellyfin.Item, sortByRaw, sortOrder string) {

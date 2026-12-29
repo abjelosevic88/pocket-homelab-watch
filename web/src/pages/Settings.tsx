@@ -189,9 +189,11 @@ function JellyfinAccount() {
               <p className="muted small">TV &amp; mobile Jellyfin apps (Wholphin, Infuse, Swiftfin, Pocket Homelab) can connect to <code>{base}/jellyfin</code> using your Pocket Watch login or an API token.</p>
               <div className="row wrap">
                 {isAdmin && <button type="button" className="btn sm" onClick={() => api.post(`${V1}/connection/scan`).then(() => toast('Scanning media folders…')).catch(e => toast(errMsg(e), 'err'))}><Icon name="refresh" size={14} />Scan folders now</button>}
+                {isAdmin && <button type="button" className="btn sm" onClick={() => api.post(`${V1}/native/analyze`).then(() => toast('Detecting TV intros & generating seek previews…')).catch(e => toast(errMsg(e), 'err'))}><Icon name="sparkles" size={14} />Generate previews &amp; intros</button>}
                 <button type="button" className="btn sm ghost" onClick={() => setMigrateOpen(true)}><Icon name="server" size={14} />Import from Jellyfin…</button>
               </div>
               {c.native_scan && <p className="muted small">{c.native_scan.scanning ? 'Scanning now…' : c.native_scan.last_scan ? `Last scan ${fmtDateTime(c.native_scan.last_scan)}.` : 'Waiting for first scan.'}{c.native_scan.error ? <span className="danger-text"> {c.native_scan.error}</span> : null}</p>}
+              {c.native_analyze && <p className="muted small">{c.native_analyze.running ? c.native_analyze.message || 'Analyzing media…' : `${c.native_analyze.trickplay_ready} titles with seek previews · ${c.native_analyze.intros_detected} intros & ${c.native_analyze.outros_detected} outros detected.`}</p>}
             </div>
           )}
           {mode === 'bundled' && c.bundled_admin && (

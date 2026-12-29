@@ -18,20 +18,25 @@ import (
 
 // Virtual library view IDs returned to Jellyfin TV/mobile clients (Wholphin, Pocket Homelab, Infuse, Swiftfin).
 const (
-	nativeMoviesViewID = "11111111111111111111111111111111"
-	nativeShowsViewID  = "22222222222222222222222222222222"
+	nativeMoviesViewID      = "11111111111111111111111111111111"
+	nativeShowsViewID       = "22222222222222222222222222222222"
+	nativeCollectionsViewID = "33333333333333333333333333333333"
+	nativePlaylistsViewID   = "44444444444444444444444444444444"
 )
 
 var (
-	reGWUserItems   = regexp.MustCompile(`(?i)^/Users/([^/]+)/(Items|Views|PlayedItems|FavoriteItems)(?:/([^/]+))?(/Resume|/Latest)?$`)
-	reGWItemsID     = regexp.MustCompile(`(?i)^/Items/([^/]+)(?:/(Images|Similar|PlaybackInfo)(?:/([^/]+)(?:/([^/]+))?)?)?$`)
-	reGWShows       = regexp.MustCompile(`(?i)^/Shows/([^/]+)/(Seasons|Episodes)$`)
-	reGWUserPlayed  = regexp.MustCompile(`(?i)^/(UserPlayedItems|UserFavoriteItems)/([^/]+)$`)
-	reGWUserData    = regexp.MustCompile(`(?i)^/UserItems/([^/]+)/UserData$`)
-	reGWVideoStream = regexp.MustCompile(`(?i)^/Videos/([^/]+)/stream(?:\.[a-z0-9]+)?$`)
-	reGWVideoHLS    = regexp.MustCompile(`(?i)^/Videos/([^/]+)/hls/([^/]+)/([^/]+)$`)
-	reGWVideoSubs   = regexp.MustCompile(`(?i)^/Videos/([^/]+)/([^/]+)/Subtitles/(\d+)/[^/]+/Stream\.([a-z0-9]+)$`)
-	reGWMediaSegs   = regexp.MustCompile(`(?i)^/MediaSegments/([^/]+)$`)
+	reGWUserItems      = regexp.MustCompile(`(?i)^/Users/([^/]+)/(Items|Views|PlayedItems|FavoriteItems)(?:/([^/]+))?(/Resume|/Latest)?$`)
+	reGWItemsID        = regexp.MustCompile(`(?i)^/Items/([^/]+)(?:/(Images|Similar|PlaybackInfo)(?:/([^/]+)(?:/([^/]+))?)?)?$`)
+	reGWShows          = regexp.MustCompile(`(?i)^/Shows/([^/]+)/(Seasons|Episodes)$`)
+	reGWUserPlayed     = regexp.MustCompile(`(?i)^/(UserPlayedItems|UserFavoriteItems)/([^/]+)$`)
+	reGWUserData       = regexp.MustCompile(`(?i)^/UserItems/([^/]+)/UserData$`)
+	reGWVideoStream    = regexp.MustCompile(`(?i)^/Videos/([^/]+)/stream(?:\.[a-z0-9]+)?$`)
+	reGWVideoHLS       = regexp.MustCompile(`(?i)^/Videos/([^/]+)/hls/([^/]+)/([^/]+)$`)
+	reGWVideoSubs      = regexp.MustCompile(`(?i)^/Videos/([^/]+)/([^/]+)/Subtitles/(\d+)/[^/]+/Stream\.([a-z0-9]+)$`)
+	reGWVideoTrickplay = regexp.MustCompile(`(?i)^/Videos/([^/]+)/Trickplay/(\d+)/(\d+)\.jpg$`)
+	reGWMediaSegs      = regexp.MustCompile(`(?i)^/MediaSegments/([^/]+)$`)
+	reGWPlaylistItems  = regexp.MustCompile(`(?i)^/Playlists/([^/]+)/Items$`)
+	reGWCollectionItem = regexp.MustCompile(`(?i)^/Collections/([^/]+)/Items$`)
 )
 
 // handleGatewayPublic handles unauthenticated Jellyfin discovery & password login endpoints
@@ -245,9 +250,9 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 
-	// ---- User views (Films / Shows folders) ----
+	// ---- User views (Films / Shows / Collections / Playlists) ----
 	if r.Method == http.MethodGet && strings.EqualFold(path, "/UserViews") {
-		s.writeNativeViews(w)
+		s.writeNativeViews(w, r, u.ID)
 		return
 	}
 	if m := reGWUserItems.FindStringSubmatch(path); m != nil {
@@ -256,7 +261,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		tail := strings.ToLower(m[4])
 		switch sub {
 		case "views":
-			s.writeNativeViews(w)
+			s.writeNativeViews(w, r, u.ID)
 			return
 		case "items":
 			switch {
@@ -464,7 +469,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 				return
 			}
 		case "images":
-			if !s.native.ServeImage(w, r, id, subType) {
+			if !s.serveNativeImageOrGroup(w, r, u.ID, id, subType) {
 				http.NotFound(w, r)
 			}
 			return
@@ -525,10 +530,106 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		}
 		return
 	}
+	if m := reGWVideoTrickplay.FindStringSubmatch(path); m != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		wd, _ := strconv.Atoi(m[2])
+		tile, _ := strconv.Atoi(m[3])
+		if !s.native.ServeTrickplay(w, r, m[1], wd, tile) {
+			http.NotFound(w, r)
+		}
+		return
+	}
 	if m := reGWMediaSegs.FindStringSubmatch(path); m != nil && r.Method == http.MethodGet {
 		segs, _ := nb.Segments(ctx, m[1])
 		writeJSON(w, http.StatusOK, map[string]any{"Items": nz(segs), "TotalRecordCount": len(segs)})
 		return
+	}
+
+	// ---- Playlists & Collections ----
+	if strings.EqualFold(path, "/Playlists") && r.Method == http.MethodPost {
+		var body struct {
+			Name string   `json:"Name"`
+			Ids  []string `json:"Ids"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		name := firstNonEmpty(strings.TrimSpace(body.Name), strings.TrimSpace(q.Get("Name")))
+		if name == "" {
+			gatewayError(w, http.StatusBadRequest, "Name required")
+			return
+		}
+		p, err := s.store.CreateNativePlaylist(ctx, u.ID, name, "")
+		if err != nil {
+			gatewayError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ids := body.Ids
+		if raw := q.Get("Ids"); raw != "" {
+			ids = append(ids, splitCSV(raw)...)
+		}
+		for _, id := range ids {
+			_ = s.store.AddNativePlaylistItem(ctx, u.ID, p.ID, id)
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"Id": p.ID})
+		return
+	}
+	if m := reGWPlaylistItems.FindStringSubmatch(path); m != nil {
+		pid := m[1]
+		switch r.Method {
+		case http.MethodGet:
+			raw, err := s.store.NativePlaylistItems(ctx, u.ID, pid)
+			if err != nil {
+				gatewayError(w, http.StatusNotFound, "not found")
+				return
+			}
+			nbTyped := &nativeBackend{s: s, u: u, account: jc.user}
+			writeJSON(w, http.StatusOK, nbTyped.wrapItems(ctx, raw))
+			return
+		case http.MethodPost:
+			for _, id := range splitCSV(q.Get("ids")) {
+				_ = s.store.AddNativePlaylistItem(ctx, u.ID, pid, id)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case http.MethodDelete:
+			for _, id := range splitCSV(q.Get("entryIds")) {
+				_ = s.store.RemoveNativePlaylistItem(ctx, u.ID, pid, id)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+	if strings.EqualFold(path, "/Collections") && r.Method == http.MethodPost {
+		name := strings.TrimSpace(q.Get("name"))
+		if name == "" {
+			gatewayError(w, http.StatusBadRequest, "name required")
+			return
+		}
+		c, err := s.store.CreateNativeCollection(ctx, name, "", u.ID)
+		if err != nil {
+			gatewayError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		for _, id := range splitCSV(q.Get("ids")) {
+			_ = s.store.AddNativeCollectionItem(ctx, c.ID, id)
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"Id": c.ID})
+		return
+	}
+	if m := reGWCollectionItem.FindStringSubmatch(path); m != nil {
+		cid := m[1]
+		switch r.Method {
+		case http.MethodPost:
+			for _, id := range splitCSV(q.Get("ids")) {
+				_ = s.store.AddNativeCollectionItem(ctx, cid, id)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case http.MethodDelete:
+			for _, id := range splitCSV(q.Get("ids")) {
+				_ = s.store.RemoveNativeCollectionItem(ctx, cid, id)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
 
 	// ---- Played / Favorite / UserData ----
@@ -597,10 +698,29 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	gatewayError(w, http.StatusNotFound, "unsupported endpoint on built-in Pocket library")
 }
 
-func (s *Server) writeNativeViews(w http.ResponseWriter) {
+func (s *Server) writeNativeViews(w http.ResponseWriter, r *http.Request, uid int64) {
 	items := []jellyfin.Item{
 		{ID: nativeMoviesViewID, Name: "Movies", SortName: "Movies", Type: "CollectionFolder", CollectionType: "movies", IsFolder: true},
 		{ID: nativeShowsViewID, Name: "Shows", SortName: "Shows", Type: "CollectionFolder", CollectionType: "tvshows", IsFolder: true},
 	}
+	if cols, err := s.store.ListNativeCollections(r.Context()); err == nil && len(cols) > 0 {
+		items = append(items, jellyfin.Item{ID: nativeCollectionsViewID, Name: "Collections", SortName: "Collections", Type: "CollectionFolder", CollectionType: "boxsets", IsFolder: true})
+	}
+	if pls, err := s.store.ListNativePlaylists(r.Context(), uid); err == nil && len(pls) > 0 {
+		items = append(items, jellyfin.Item{ID: nativePlaylistsViewID, Name: "Playlists", SortName: "Playlists", Type: "CollectionFolder", CollectionType: "playlists", IsFolder: true})
+	}
 	writeJSON(w, http.StatusOK, jellyfin.Items{Items: items, TotalRecordCount: len(items)})
+}
+
+func (s *Server) serveNativeImageOrGroup(w http.ResponseWriter, r *http.Request, uid int64, id, imgType string) bool {
+	if s.native.ServeImage(w, r, id, imgType) {
+		return true
+	}
+	if c, err := s.store.GetNativeCollection(r.Context(), id); err == nil && c.FirstItemID != "" {
+		return s.native.ServeImage(w, r, c.FirstItemID, imgType)
+	}
+	if p, err := s.store.GetNativePlaylist(r.Context(), uid, id); err == nil && p.FirstItemID != "" {
+		return s.native.ServeImage(w, r, p.FirstItemID, imgType)
+	}
+	return false
 }

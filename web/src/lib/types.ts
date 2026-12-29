@@ -83,6 +83,7 @@ export interface Connection {
   bundled: boolean; bundled_admin?: { user: string; password: string }
   native?: boolean; driver?: string; movies_dir?: string; shows_dir?: string
   native_scan?: { scanning: boolean; last_scan: string; error: string }
+  native_analyze?: { running: boolean; message: string; trickplay_ready: number; intros_detected: number; outros_detected: number }
   hwaccel?: HWAccelStatus
   server_name?: string; server_version?: string; public_url?: string; username?: string; custom_url?: string; server_url: boolean; quick_connect?: boolean
   core: boolean; core_configured: boolean; counts?: { MovieCount: number; SeriesCount: number; EpisodeCount: number }; sync: SyncState; syncing: boolean

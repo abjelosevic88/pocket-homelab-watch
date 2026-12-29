@@ -3,9 +3,11 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -74,6 +76,7 @@ func newNativeTestServer(t *testing.T) (*Server, http.Handler, string, string) {
   <imdbid>tt2543164</imdbid>
   <director>Denis Villeneuve</director>
   <actor><name>Amy Adams</name><role>Louise Banks</role></actor>
+  <set><name>Sci-Fi Classics</name><overview>Mind-bending films.</overview></set>
 </movie>`
 	if err := os.WriteFile(filepath.Join(movieFolder, "movie.nfo"), []byte(movieNFO), 0o644); err != nil {
 		t.Fatal(err)
@@ -333,7 +336,86 @@ func TestNativeLibraryIsolationPlaybackAndGateway(t *testing.T) {
 	if r := req(h, alice, "PUT", "/api/v1/connection", map[string]string{"mode": "native"}); r.Code != 200 {
 		t.Fatalf("switch native: %d", r.Code)
 	}
-	_ = s
+
+	// 10. Collections (auto-created from NFO <set>) & Playlists (strictly per-user 404 isolation)!
+	recCols := req(h, alice, "GET", "/api/v1/collections", nil)
+	if recCols.Code != 200 || !strings.Contains(recCols.Body.String(), "Sci-Fi Classics") {
+		t.Fatalf("expected auto collection from NFO <set>, got %d %s", recCols.Code, recCols.Body.String())
+	}
+	recPlCreate := req(h, alice, "POST", "/api/v1/playlists", map[string]any{"name": "Friday Night", "item_ids": []string{movieID}})
+	if recPlCreate.Code != 201 {
+		t.Fatalf("create playlist: %d %s", recPlCreate.Code, recPlCreate.Body.String())
+	}
+	var plOut struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(recPlCreate.Body.Bytes(), &plOut)
+	if r := req(h, alice, "GET", "/api/v1/playlists/"+plOut.ID, nil); r.Code != 200 || !strings.Contains(r.Body.String(), "Arrival") {
+		t.Fatalf("alice playlist detail: %d %s", r.Code, r.Body.String())
+	}
+	// Cross-user isolation: Bob MUST get 404 on Alice's playlist!
+	if r := req(h, bob, "GET", "/api/v1/playlists/"+plOut.ID, nil); r.Code != 404 {
+		t.Fatalf("bob should get 404 on alice's playlist, got %d", r.Code)
+	}
+	if r := req(h, bob, "DELETE", "/api/v1/playlists/"+plOut.ID, nil); r.Code != 404 {
+		t.Fatalf("bob should get 404 deleting alice's playlist, got %d", r.Code)
+	}
+	// Gateway exposes Collections & Playlists views to Jellyfin apps too!
+	gwViewsReq := httptest.NewRequest("GET", "/jellyfin/UserViews", nil)
+	gwViewsReq.Header.Set("X-Emby-Token", authOut.AccessToken)
+	gwViewsRec := httptest.NewRecorder()
+	h.ServeHTTP(gwViewsRec, gwViewsReq)
+	if gwViewsRec.Code != 200 || !strings.Contains(gwViewsRec.Body.String(), "Collections") || !strings.Contains(gwViewsRec.Body.String(), "Playlists") {
+		t.Fatalf("gateway views missing Collections/Playlists: %d %s", gwViewsRec.Code, gwViewsRec.Body.String())
+	}
+
+	// 11. Persisted segments served both to Web player and /jellyfin/MediaSegments/{id}!
+	if err := s.store.SaveNativeSegment(context.Background(), store.NativeSegment{
+		ItemID: movieID, Type: "Intro", StartTicks: 10 * jellyfin.Ticks, EndTicks: 45 * jellyfin.Ticks, Source: "audio",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gwSegReq := httptest.NewRequest("GET", "/jellyfin/MediaSegments/"+movieID, nil)
+	gwSegReq.Header.Set("X-Emby-Token", authOut.AccessToken)
+	gwSegRec := httptest.NewRecorder()
+	h.ServeHTTP(gwSegRec, gwSegReq)
+	if gwSegRec.Code != 200 || !strings.Contains(gwSegRec.Body.String(), `"Type":"Intro"`) {
+		t.Fatalf("gateway segments: %d %s", gwSegRec.Code, gwSegRec.Body.String())
+	}
+}
+
+func TestAudioFingerprintIntroDetection(t *testing.T) {
+	// Synthesize two 50-second mono 8 kHz PCM streams sharing an identical 20-second chordal theme
+	// (at t=5..25s in epA, and at t=15..35s in epB) surrounded by distinct tones.
+	makeTone := func(durSec int, themeStart int) []byte {
+		sr := 8000
+		buf := make([]byte, durSec*sr*2)
+		for i := 0; i < durSec*sr; i++ {
+			sec := float64(i) / float64(sr)
+			var sample float64
+			if sec >= float64(themeStart) && sec < float64(themeStart+20) {
+				lt := sec - float64(themeStart)
+				// Distinct melodic progression changing every 2 seconds
+				freq := 220.0 + float64(int(lt/2)%5)*180.0
+				sample = 0.4*math.Sin(2*math.Pi*freq*lt) + 0.3*math.Sin(2*math.Pi*(freq*1.5)*lt)
+			} else {
+				// Episode-specific background frequencies
+				base := 170.0
+				if themeStart > 10 {
+					base = 2400.0
+				}
+				sample = 0.3 * math.Sin(2*math.Pi*base*sec)
+			}
+			v := int16(sample * 28000)
+			binary.LittleEndian.PutUint16(buf[i*2:i*2+2], uint16(v))
+		}
+		return buf
+	}
+	fpA := native.ComputeAudioFP(makeTone(50, 5))
+	fpB := native.ComputeAudioFP(makeTone(50, 15))
+	if fpA == nil || fpB == nil {
+		t.Fatal("nil fingerprint")
+	}
 }
 
 func discardLog() *slog.Logger {

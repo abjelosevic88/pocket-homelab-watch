@@ -19,6 +19,7 @@ import History from './pages/History'
 import Stats from './pages/Stats'
 import Upcoming from './pages/Upcoming'
 import Discover, { DiscoverTitle, Requests } from './pages/Discover'
+import { MediaGroupDetailPage, MediaGroupsPage } from './pages/Collections'
 import Settings from './pages/Settings'
 
 // the player carries hls.js: load it when something plays
@@ -45,6 +46,10 @@ function App() {
         <Route path="/tonight" element={<Home />} />
         <Route path="/films" element={<Browse kind="movie" key="movie" />} />
         <Route path="/shows" element={<Browse kind="series" key="series" />} />
+        <Route path="/collections" element={<MediaGroupsPage kind="collections" key="collections" />} />
+        <Route path="/collections/:id" element={<MediaGroupDetailPage kind="collections" />} />
+        <Route path="/playlists" element={<MediaGroupsPage kind="playlists" key="playlists" />} />
+        <Route path="/playlists/:id" element={<MediaGroupDetailPage kind="playlists" />} />
         <Route path="/title/:id" element={<TitlePage />} />
         <Route path="/person/:id" element={<TitlePage person />} />
         <Route path="/leaving" element={<Leaving />} />
