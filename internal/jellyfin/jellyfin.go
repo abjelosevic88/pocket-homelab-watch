@@ -456,7 +456,8 @@ type Person struct {
 // Chapter is a chapter mark.
 type Chapter struct {
 	StartPositionTicks int64  `json:"StartPositionTicks"`
-	Name               string `json:"Name"`
+	Name               string `json:"Name,omitempty"`
+	ImageDateModified  string `json:"ImageDateModified"`
 }
 
 // Trickplay describes one width of seek-preview tiles.

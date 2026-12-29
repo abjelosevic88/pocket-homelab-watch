@@ -1070,6 +1070,12 @@ func (b *nativeBackend) toJFItem(
 		}
 		if it.ChaptersJSON != "" && it.ChaptersJSON != "[]" {
 			_ = json.Unmarshal([]byte(it.ChaptersJSON), &jf.Chapters)
+			chDate := firstNonEmpty(normalizeJFDate(it.DateCreated), "2020-01-01T00:00:00Z")
+			for i := range jf.Chapters {
+				if jf.Chapters[i].ImageDateModified == "" {
+					jf.Chapters[i].ImageDateModified = chDate
+				}
+			}
 		}
 		for _, p := range people {
 			jp := jellyfin.Person{ID: p.ID, Name: p.Name, Role: p.Role, Type: normalizePersonKind(p.Kind)}
