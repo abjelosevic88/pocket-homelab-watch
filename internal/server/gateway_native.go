@@ -61,7 +61,7 @@ func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, pat
 			"LocalAddress":           localAddr,
 			"ServerName":             name,
 			"Version":                "10.10.7",
-			"ProductName":            "Pocket Watch",
+			"ProductName":            "Jellyfin Server",
 			"OperatingSystem":        "Linux",
 			"Id":                     store.NativeID("pocket-watch-server", s.cfg.DataDir),
 			"StartupWizardCompleted": true,
@@ -233,7 +233,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 			"LocalAddress":           localAddr,
 			"ServerName":             pub.ServerName,
 			"Version":                "10.10.7",
-			"ProductName":            "Pocket Watch",
+			"ProductName":            "Jellyfin Server",
 			"OperatingSystem":        "Linux",
 			"StartupWizardCompleted": true,
 		})

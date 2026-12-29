@@ -236,7 +236,7 @@ func TestNativeLibraryIsolationPlaybackAndGateway(t *testing.T) {
 	// 6. Native Jellyfin gateway (/jellyfin/*) for Wholphin / Pocket Homelab iOS!
 	pubRec := httptest.NewRecorder()
 	h.ServeHTTP(pubRec, httptest.NewRequest("GET", "/jellyfin/System/Info/Public", nil))
-	if pubRec.Code != 200 || !strings.Contains(pubRec.Body.String(), "Pocket Watch") {
+	if pubRec.Code != 200 || !strings.Contains(pubRec.Body.String(), `"ProductName":"Jellyfin Server"`) || !strings.Contains(pubRec.Body.String(), `"ServerName":"Pocket Watch"`) {
 		t.Fatalf("gateway public: %d %s", pubRec.Code, pubRec.Body.String())
 	}
 	authBody, _ := json.Marshal(map[string]string{"Username": "alice@example.com", "Pw": "password123"})
