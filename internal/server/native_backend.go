@@ -206,6 +206,7 @@ func (b *nativeBackend) Item(ctx context.Context, id string) (*jellyfin.Item, er
 			Name:      p.Name,
 			SortName:  p.Name,
 			Type:      "Person",
+			MediaType: "Unknown",
 			ImageTags: map[string]string{},
 		}
 		if p.PhotoPath != "" && !strings.HasPrefix(p.PhotoPath, "http") {
@@ -264,7 +265,7 @@ func (b *nativeBackend) Items(ctx context.Context, q url.Values) (*jellyfin.Item
 		}
 		out := make([]jellyfin.Item, 0, len(people))
 		for _, p := range people {
-			it := jellyfin.Item{ID: p.ID, Name: p.Name, SortName: p.Name, Type: "Person", ImageTags: map[string]string{}}
+			it := jellyfin.Item{ID: p.ID, Name: p.Name, SortName: p.Name, Type: "Person", MediaType: "Unknown", ImageTags: map[string]string{}}
 			if p.PhotoPath != "" && !strings.HasPrefix(p.PhotoPath, "http") {
 				it.ImageTags["Primary"] = store.NativeID(p.PhotoPath)[:8]
 			}
@@ -647,7 +648,7 @@ func (b *nativeBackend) Genres(ctx context.Context, types string) (*jellyfin.Ite
 	}
 	out := make([]jellyfin.Item, 0, len(names))
 	for _, g := range names {
-		out = append(out, jellyfin.Item{ID: store.NativeID("genre", g), Name: g, SortName: g, Type: "Genre"})
+		out = append(out, jellyfin.Item{ID: store.NativeID("genre", g), Name: g, SortName: g, Type: "Genre", MediaType: "Unknown"})
 	}
 	return &jellyfin.Items{Items: out, TotalRecordCount: len(out)}, nil
 }
@@ -784,7 +785,13 @@ func (b *nativeBackend) Segments(ctx context.Context, id string) ([]jellyfin.Seg
 	if rows, err := b.s.store.NativeSegments(ctx, id); err == nil && len(rows) > 0 {
 		out := make([]jellyfin.Segment, 0, len(rows))
 		for _, sg := range rows {
-			out = append(out, jellyfin.Segment{Type: sg.Type, StartTicks: sg.StartTicks, EndTicks: sg.EndTicks})
+			out = append(out, jellyfin.Segment{
+				ID:         store.NativeID("seg", id, sg.Type, strconv.FormatInt(sg.StartTicks, 10)),
+				ItemID:     id,
+				Type:       sg.Type,
+				StartTicks: sg.StartTicks,
+				EndTicks:   sg.EndTicks,
+			})
 		}
 		return out, nil
 	}
@@ -816,7 +823,13 @@ func (b *nativeBackend) Segments(ctx context.Context, id string) ([]jellyfin.Seg
 			end = chs[i+1].StartPositionTicks
 		}
 		if end > ch.StartPositionTicks {
-			segs = append(segs, jellyfin.Segment{Type: typ, StartTicks: ch.StartPositionTicks, EndTicks: end})
+			segs = append(segs, jellyfin.Segment{
+				ID:         store.NativeID("seg", id, typ, strconv.FormatInt(ch.StartPositionTicks, 10)),
+				ItemID:     id,
+				Type:       typ,
+				StartTicks: ch.StartPositionTicks,
+				EndTicks:   end,
+			})
 		}
 	}
 	return segs, nil
@@ -898,11 +911,12 @@ func (b *nativeBackend) toJFItem(
 		OriginalTitle:     it.OriginalTitle,
 		SortName:          it.SortName,
 		Type:              it.Type,
+		MediaType:         jfMediaType(it.Type),
 		IsFolder:          it.Type == "Series" || it.Type == "Season",
 		ProductionYear:    it.Year,
-		PremiereDate:      it.PremiereDate,
-		EndDate:           it.EndDate,
-		DateCreated:       it.DateCreated,
+		PremiereDate:      normalizeJFDate(it.PremiereDate),
+		EndDate:           normalizeJFDate(it.EndDate),
+		DateCreated:       normalizeJFDate(it.DateCreated),
 		Status:            it.Status,
 		OfficialRating:    it.OfficialRating,
 		CommunityRating:   it.CommunityRating,
@@ -979,7 +993,9 @@ func (b *nativeBackend) toJFItem(
 		PlayCount:             ud.PlayCount,
 		IsFavorite:            ud.IsFavorite,
 		Played:                ud.Played,
-		LastPlayedDate:        ud.LastPlayedDate,
+		Key:                   it.ID,
+		ItemID:                it.ID,
+		LastPlayedDate:        normalizeJFDate(ud.LastPlayedDate),
 	}
 	if it.Type == "Series" {
 		unp := unpBySeries[it.ID]
@@ -1006,6 +1022,10 @@ func (b *nativeBackend) toJFItem(
 		if it.Path != "" {
 			var streams []jellyfin.MediaStream
 			_ = json.Unmarshal([]byte(it.StreamsJSON), &streams)
+			normalizeMediaStreams(streams)
+			if streams == nil {
+				streams = []jellyfin.MediaStream{}
+			}
 			defAudio := -1
 			for _, st := range streams {
 				if st.Type == "Audio" && st.IsDefault {
@@ -1022,17 +1042,21 @@ func (b *nativeBackend) toJFItem(
 				}
 			}
 			ms := jellyfin.MediaSource{
-				ID:                   it.ID,
-				Name:                 filepath.Base(it.Path),
-				Container:            it.Container,
-				Size:                 it.FileSize,
-				Bitrate:              it.Bitrate,
-				RunTimeTicks:         it.RunTimeTicks,
-				ETag:                 tag,
-				MediaStreams:         streams,
-				SupportsDirectPlay:   true,
-				SupportsDirectStream: true,
-				SupportsTranscoding:  true,
+				Protocol:               "File",
+				Type:                   "Default",
+				ID:                     it.ID,
+				Name:                   filepath.Base(it.Path),
+				Container:              it.Container,
+				Size:                   it.FileSize,
+				Bitrate:                it.Bitrate,
+				RunTimeTicks:           it.RunTimeTicks,
+				ETag:                   tag,
+				MediaStreams:           streams,
+				SupportsDirectPlay:     true,
+				SupportsDirectStream:   true,
+				SupportsTranscoding:    true,
+				SupportsProbing:        true,
+				TranscodingSubProtocol: "hls",
 			}
 			if defAudio >= 0 {
 				ms.DefaultAudioStreamIndex = &defAudio
@@ -1048,7 +1072,7 @@ func (b *nativeBackend) toJFItem(
 			_ = json.Unmarshal([]byte(it.ChaptersJSON), &jf.Chapters)
 		}
 		for _, p := range people {
-			jp := jellyfin.Person{ID: p.ID, Name: p.Name, Role: p.Role, Type: p.Kind}
+			jp := jellyfin.Person{ID: p.ID, Name: p.Name, Role: p.Role, Type: normalizePersonKind(p.Kind)}
 			if p.PhotoPath != "" && !strings.HasPrefix(p.PhotoPath, "http") {
 				jp.PrimaryImageTag = store.NativeID(p.PhotoPath)[:8]
 			}
@@ -1058,19 +1082,72 @@ func (b *nativeBackend) toJFItem(
 	return jf
 }
 
+func jfMediaType(itemType string) string {
+	if itemType == "Movie" || itemType == "Episode" || itemType == "Video" {
+		return "Video"
+	}
+	return "Unknown"
+}
+
+func normalizeJFDate(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if len(s) == 10 && s[4] == '-' && s[7] == '-' {
+		return s + "T00:00:00Z"
+	}
+	if _, err := time.Parse(time.RFC3339, s); err == nil {
+		return s
+	}
+	if t, err := time.Parse("2006-01-02 15:04:05", s); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	return ""
+}
+
+func normalizePersonKind(k string) string {
+	switch k {
+	case "Actor", "Director", "Writer", "Producer", "GuestStar", "Composer":
+		return k
+	default:
+		return "Actor"
+	}
+}
+
+func normalizeMediaStreams(streams []jellyfin.MediaStream) {
+	for i := range streams {
+		st := &streams[i]
+		if st.VideoRange == "" {
+			st.VideoRange = "Unknown"
+		}
+		if st.VideoRangeType == "" {
+			st.VideoRangeType = "Unknown"
+		}
+		if st.AudioSpatialFormat == "" {
+			st.AudioSpatialFormat = "None"
+		}
+		if st.Type == "Subtitle" && (st.IsTextSubtitleStream || st.IsExternal) {
+			st.SupportsExternalStream = true
+		}
+	}
+}
+
 func (b *nativeBackend) collectionToJF(c store.NativeCollection) *jellyfin.Item {
 	it := &jellyfin.Item{
 		ID:                      c.ID,
 		Name:                    c.Name,
 		SortName:                c.SortName,
 		Type:                    "BoxSet",
+		MediaType:               "Unknown",
 		IsFolder:                true,
 		Overview:                c.Overview,
 		ChildCount:              c.ItemCount,
 		RecursiveItemCount:      c.ItemCount,
-		DateCreated:             c.CreatedAt,
+		DateCreated:             normalizeJFDate(c.CreatedAt),
 		PrimaryImageAspectRatio: 0.6667,
 		ImageTags:               map[string]string{},
+		UserData:                &jellyfin.UserData{Key: c.ID, ItemID: c.ID},
 	}
 	if c.FirstItemID != "" {
 		it.ImageTags["Primary"] = "1"
@@ -1085,13 +1162,15 @@ func (b *nativeBackend) playlistToJF(p store.NativePlaylist) *jellyfin.Item {
 		Name:                    p.Name,
 		SortName:                store.SortTitle(p.Name),
 		Type:                    "Playlist",
+		MediaType:               "Unknown",
 		IsFolder:                true,
 		Overview:                p.Overview,
 		ChildCount:              p.ItemCount,
 		RecursiveItemCount:      p.ItemCount,
-		DateCreated:             p.CreatedAt,
+		DateCreated:             normalizeJFDate(p.CreatedAt),
 		PrimaryImageAspectRatio: 0.6667,
 		ImageTags:               map[string]string{},
+		UserData:                &jellyfin.UserData{Key: p.ID, ItemID: p.ID},
 	}
 	if p.FirstItemID != "" {
 		it.ImageTags["Primary"] = "1"

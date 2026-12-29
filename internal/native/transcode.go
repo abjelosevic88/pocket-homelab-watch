@@ -372,19 +372,26 @@ func (e *Engine) DecidePlayback(it *store.NativeItem, rawBody map[string]any) (*
 		e.registerTranscode(plan)
 	}
 
-	// Build Jellyfin MediaSource.
+	// Build Jellyfin MediaSource with all non-nullable MediaSourceInfo / MediaStream fields.
+	if streams == nil {
+		streams = []jellyfin.MediaStream{}
+	}
 	ms := jellyfin.MediaSource{
-		ID:                   it.ID,
-		Name:                 filepath.Base(it.Path),
-		Container:            it.Container,
-		Size:                 it.FileSize,
-		Bitrate:              it.Bitrate,
-		RunTimeTicks:         it.RunTimeTicks,
-		ETag:                 it.ImageTag,
-		MediaStreams:         streams,
-		SupportsDirectPlay:   canDirect,
-		SupportsDirectStream: canDirect,
-		SupportsTranscoding:  e.ffmpegBin != "",
+		Protocol:               "File",
+		Type:                   "Default",
+		ID:                     it.ID,
+		Name:                   filepath.Base(it.Path),
+		Container:              it.Container,
+		Size:                   it.FileSize,
+		Bitrate:                it.Bitrate,
+		RunTimeTicks:           it.RunTimeTicks,
+		ETag:                   it.ImageTag,
+		MediaStreams:           streams,
+		SupportsDirectPlay:     canDirect,
+		SupportsDirectStream:   canDirect,
+		SupportsTranscoding:    e.ffmpegBin != "",
+		SupportsProbing:        true,
+		TranscodingSubProtocol: "http",
 	}
 	if defAudio >= 0 {
 		ms.DefaultAudioStreamIndex = &defAudio
@@ -405,11 +412,21 @@ func (e *Engine) DecidePlayback(it *store.NativeItem, rawBody map[string]any) (*
 		ms.TranscodingContainer = "ts"
 	}
 
-	// Populate DeliveryUrl for text subtitles so external Jellyfin clients (Wholphin, Swiftfin) find them.
+	// Populate DeliveryUrl & required enum defaults so Jellyfin Kotlin SDK (Wholphin) deserializes cleanly.
 	for i := range ms.MediaStreams {
 		st := &ms.MediaStreams[i]
+		if st.VideoRange == "" {
+			st.VideoRange = "Unknown"
+		}
+		if st.VideoRangeType == "" {
+			st.VideoRangeType = "Unknown"
+		}
+		if st.AudioSpatialFormat == "" {
+			st.AudioSpatialFormat = "None"
+		}
 		if st.Type == "Subtitle" {
 			if st.IsTextSubtitleStream {
+				st.SupportsExternalStream = true
 				st.DeliveryMethod = "External"
 				st.DeliveryURL = fmt.Sprintf("/Videos/%s/%s/Subtitles/%d/0/Stream.vtt", it.ID, it.ID, st.Index)
 			} else if st.Index == burnSub {

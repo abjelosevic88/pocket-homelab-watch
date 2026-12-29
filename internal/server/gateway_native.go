@@ -153,6 +153,87 @@ func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, pat
 	return false
 }
 
+func gatewayUserDTO(u *store.User, serverID string) map[string]any {
+	isAdmin := u.Role == "admin"
+	return map[string]any{
+		"Id":                        nativeUserUUID(u.ID),
+		"Name":                      firstNonEmpty(u.Name, u.Email),
+		"ServerId":                  serverID,
+		"HasPassword":               u.PasswordHash != "",
+		"HasConfiguredPassword":     u.PasswordHash != "",
+		"HasConfiguredEasyPassword": false,
+		"EnableAutoLogin":           false,
+		"Configuration": map[string]any{
+			"PlayDefaultAudioTrack":      true,
+			"DisplayMissingEpisodes":     false,
+			"GroupedFolders":             []string{},
+			"SubtitleMode":               "Default",
+			"DisplayCollectionsView":     true,
+			"EnableLocalPassword":        false,
+			"OrderedViews":               []string{},
+			"LatestItemsExcludes":        []string{},
+			"MyMediaExcludes":            []string{},
+			"HidePlayedInLatest":         true,
+			"RememberAudioSelections":    true,
+			"RememberSubtitleSelections": true,
+			"EnableNextEpisodeAutoPlay":  true,
+		},
+		"Policy": map[string]any{
+			"IsAdministrator":                 isAdmin,
+			"IsHidden":                        false,
+			"EnableCollectionManagement":      true,
+			"EnableSubtitleManagement":        false,
+			"EnableLyricManagement":           false,
+			"IsDisabled":                      false,
+			"EnableUserPreferenceAccess":      true,
+			"EnableRemoteControlOfOtherUsers": false,
+			"EnableSharedDeviceControl":       false,
+			"EnableRemoteAccess":              true,
+			"EnableLiveTvManagement":          false,
+			"EnableLiveTvAccess":              false,
+			"EnableMediaPlayback":             true,
+			"EnableAudioPlaybackTranscoding":  true,
+			"EnableVideoPlaybackTranscoding":  true,
+			"EnablePlaybackRemuxing":          true,
+			"ForceRemoteSourceTranscoding":    false,
+			"EnableContentDeletion":           isAdmin,
+			"EnableContentDownloading":        false,
+			"EnableSyncTranscoding":           true,
+			"EnableMediaConversion":           false,
+			"EnableAllDevices":                true,
+			"EnableAllChannels":               true,
+			"EnableAllFolders":                true,
+			"InvalidLoginAttemptCount":        0,
+			"LoginAttemptsBeforeLockout":      -1,
+			"MaxActiveSessions":               0,
+			"EnablePublicSharing":             false,
+			"RemoteClientBitrateLimit":        0,
+			"AuthenticationProviderId":        "PocketWatch",
+			"PasswordResetProviderId":         "PocketWatch",
+			"SyncPlayAccess":                  "None",
+		},
+	}
+}
+
+func gatewaySessionDTO(sessionID string, u *store.User, appName, deviceName string, ts time.Time) map[string]any {
+	now := ts.UTC().Format(time.RFC3339)
+	return map[string]any{
+		"Id":                    sessionID,
+		"UserId":                nativeUserUUID(u.ID),
+		"UserName":              firstNonEmpty(u.Name, u.Email),
+		"Client":                firstNonEmpty(appName, "Jellyfin Client"),
+		"DeviceName":            firstNonEmpty(deviceName, appName, "Jellyfin Client"),
+		"PlayableMediaTypes":    []string{"Video"},
+		"LastActivityDate":      now,
+		"LastPlaybackCheckIn":   now,
+		"IsActive":              true,
+		"SupportsMediaControl":  false,
+		"SupportsRemoteControl": false,
+		"HasCustomDeviceName":   false,
+		"SupportedCommands":     []string{},
+	}
+}
+
 func (s *Server) writeGatewayAuthResult(w http.ResponseWriter, ctx context.Context, u *store.User, appName, deviceName string) {
 	label := firstNonEmpty(appName, "Jellyfin client")
 	if deviceName != "" && !strings.EqualFold(deviceName, label) {
@@ -163,25 +244,10 @@ func (s *Server) writeGatewayAuthResult(w http.ResponseWriter, ctx context.Conte
 		gatewayError(w, http.StatusInternalServerError, "could not create client token")
 		return
 	}
-	jfUID := nativeUserUUID(u.ID)
 	serverID := store.NativeID("pocket-watch-server", s.cfg.DataDir)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"User": map[string]any{
-			"Id":       jfUID,
-			"Name":     firstNonEmpty(u.Name, u.Email),
-			"ServerId": serverID,
-			"Policy": map[string]any{
-				"IsAdministrator": u.Role == "admin",
-				"IsDisabled":      false,
-			},
-		},
-		"SessionInfo": map[string]any{
-			"Id":         store.RandomToken(12),
-			"UserId":     jfUID,
-			"UserName":   firstNonEmpty(u.Name, u.Email),
-			"Client":     firstNonEmpty(appName, "Jellyfin Client"),
-			"DeviceName": firstNonEmpty(deviceName, appName, "Jellyfin Client"),
-		},
+		"User":        gatewayUserDTO(u, serverID),
+		"SessionInfo": gatewaySessionDTO(store.RandomToken(12), u, appName, deviceName, time.Now()),
 		"AccessToken": plain,
 		"ServerId":    serverID,
 	})
@@ -236,6 +302,13 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 			"ProductName":            "Jellyfin Server",
 			"OperatingSystem":        "Linux",
 			"StartupWizardCompleted": true,
+			"HasPendingRestart":      false,
+			"IsShuttingDown":         false,
+			"SupportsLibraryMonitor": false,
+			"WebSocketPortNumber":    8096,
+			"CanSelfRestart":         false,
+			"CanLaunchWebBrowser":    false,
+			"HasUpdateAvailable":     false,
 		})
 		return
 	}
@@ -271,7 +344,19 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	if strings.HasPrefix(strings.ToLower(path), "/displaypreferences/") {
 		if r.Method == http.MethodGet {
 			id := strings.TrimPrefix(path, "/DisplayPreferences/")
-			writeJSON(w, http.StatusOK, map[string]any{"Id": id, "Client": q.Get("client"), "CustomPrefs": map[string]string{}})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"Id":                 id,
+				"Client":             q.Get("client"),
+				"RememberIndexing":   false,
+				"PrimaryImageHeight": 250,
+				"PrimaryImageWidth":  250,
+				"CustomPrefs":        map[string]string{},
+				"ScrollDirection":    "Horizontal",
+				"ShowBackdrop":       true,
+				"RememberSorting":    false,
+				"SortOrder":          "Ascending",
+				"ShowSidebar":        false,
+			})
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -304,18 +389,18 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	}
 
 	// ---- Users ----
+	serverID := store.NativeID("pocket-watch-server", s.cfg.DataDir)
 	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Users") || strings.EqualFold(path, "/Users/Me")) {
-		me, _ := nb.Me(ctx)
+		dto := gatewayUserDTO(u, serverID)
 		if strings.EqualFold(path, "/Users") {
-			writeJSON(w, http.StatusOK, []any{me})
+			writeJSON(w, http.StatusOK, []any{dto})
 		} else {
-			writeJSON(w, http.StatusOK, me)
+			writeJSON(w, http.StatusOK, dto)
 		}
 		return
 	}
 	if r.Method == http.MethodGet && strings.HasPrefix(strings.ToLower(path), "/users/") && strings.Count(strings.Trim(path, "/"), "/") == 1 {
-		me, _ := nb.Me(ctx)
-		writeJSON(w, http.StatusOK, me)
+		writeJSON(w, http.StatusOK, gatewayUserDTO(u, serverID))
 		return
 	}
 
@@ -471,6 +556,8 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 						"Id":             it.ID,
 						"Name":           it.Name,
 						"Type":           it.Type,
+						"MediaType":      firstNonEmpty(it.MediaType, "Unknown"),
+						"Artists":        []string{},
 						"ProductionYear": it.ProductionYear,
 						"Series":         it.SeriesName,
 						"PrimaryImageTag": func() string {
@@ -488,18 +575,14 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 			active := s.nativeSess.active(u.ID, 5*time.Minute)
 			out := make([]map[string]any, 0, len(active))
 			for _, sess := range active {
-				row := map[string]any{
-					"Id":               sess.SessionID,
-					"UserId":           nativeUserUUID(sess.UserID),
-					"UserName":         sess.UserName,
-					"Client":           sess.ClientName,
-					"DeviceName":       firstNonEmpty(sess.DeviceName, sess.ClientName),
-					"LastActivityDate": sess.UpdatedAt.UTC().Format(time.RFC3339),
-					"PlayState": map[string]any{
-						"PositionTicks": sess.Position,
-						"IsPaused":      sess.IsPaused,
-						"CanSeek":       true,
-					},
+				row := gatewaySessionDTO(sess.SessionID, u, sess.ClientName, sess.DeviceName, sess.UpdatedAt)
+				row["PlayState"] = map[string]any{
+					"PositionTicks": sess.Position,
+					"IsPaused":      sess.IsPaused,
+					"CanSeek":       true,
+					"IsMuted":       false,
+					"RepeatMode":    "RepeatNone",
+					"PlaybackOrder": "Default",
 				}
 				if it, err := nb.Item(ctx, sess.ItemID); err == nil {
 					row["NowPlayingItem"] = it
@@ -609,7 +692,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	}
 	if m := reGWMediaSegs.FindStringSubmatch(path); m != nil && r.Method == http.MethodGet {
 		segs, _ := nb.Segments(ctx, m[1])
-		writeJSON(w, http.StatusOK, map[string]any{"Items": nz(segs), "TotalRecordCount": len(segs)})
+		writeJSON(w, http.StatusOK, map[string]any{"Items": nz(segs), "TotalRecordCount": len(segs), "StartIndex": 0})
 		return
 	}
 
@@ -769,16 +852,16 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 
 func (s *Server) writeNativeViews(w http.ResponseWriter, r *http.Request, uid int64) {
 	items := []jellyfin.Item{
-		{ID: nativeMoviesViewID, Name: "Movies", SortName: "Movies", Type: "CollectionFolder", CollectionType: "movies", IsFolder: true},
-		{ID: nativeShowsViewID, Name: "Shows", SortName: "Shows", Type: "CollectionFolder", CollectionType: "tvshows", IsFolder: true},
+		{ID: nativeMoviesViewID, Name: "Movies", SortName: "Movies", Type: "CollectionFolder", MediaType: "Unknown", CollectionType: "movies", IsFolder: true},
+		{ID: nativeShowsViewID, Name: "Shows", SortName: "Shows", Type: "CollectionFolder", MediaType: "Unknown", CollectionType: "tvshows", IsFolder: true},
 	}
 	if cols, err := s.store.ListNativeCollections(r.Context()); err == nil && len(cols) > 0 {
-		items = append(items, jellyfin.Item{ID: nativeCollectionsViewID, Name: "Collections", SortName: "Collections", Type: "CollectionFolder", CollectionType: "boxsets", IsFolder: true})
+		items = append(items, jellyfin.Item{ID: nativeCollectionsViewID, Name: "Collections", SortName: "Collections", Type: "CollectionFolder", MediaType: "Unknown", CollectionType: "boxsets", IsFolder: true})
 	}
 	if pls, err := s.store.ListNativePlaylists(r.Context(), uid); err == nil && len(pls) > 0 {
-		items = append(items, jellyfin.Item{ID: nativePlaylistsViewID, Name: "Playlists", SortName: "Playlists", Type: "CollectionFolder", CollectionType: "playlists", IsFolder: true})
+		items = append(items, jellyfin.Item{ID: nativePlaylistsViewID, Name: "Playlists", SortName: "Playlists", Type: "CollectionFolder", MediaType: "Unknown", CollectionType: "playlists", IsFolder: true})
 	}
-	writeJSON(w, http.StatusOK, jellyfin.Items{Items: items, TotalRecordCount: len(items)})
+	writeJSON(w, http.StatusOK, jellyfin.Items{Items: items, TotalRecordCount: len(items), StartIndex: 0})
 }
 
 func (s *Server) serveNativeImageOrGroup(w http.ResponseWriter, r *http.Request, uid int64, id, imgType string) bool {

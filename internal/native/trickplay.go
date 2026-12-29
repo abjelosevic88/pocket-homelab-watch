@@ -59,6 +59,7 @@ func (e *Engine) TrickplayInfo(itemID string) map[string]map[string]jellyfin.Tri
 		TileHeight:     m.TileHeight,
 		ThumbnailCount: m.ThumbnailCount,
 		Interval:       m.Interval,
+		Bandwidth:      100000,
 	}
 	return map[string]map[string]jellyfin.Trickplay{
 		itemID: {

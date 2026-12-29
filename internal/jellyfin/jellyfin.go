@@ -366,55 +366,76 @@ type UserData struct {
 	PlayCount             int      `json:"PlayCount"`
 	IsFavorite            bool     `json:"IsFavorite"`
 	Played                bool     `json:"Played"`
-	LastPlayedDate        string   `json:"LastPlayedDate"`
-	PlayedPercentage      *float64 `json:"PlayedPercentage"`
-	UnplayedItemCount     *int     `json:"UnplayedItemCount"`
+	Key                   string   `json:"Key"`
+	ItemID                string   `json:"ItemId"`
+	LastPlayedDate        string   `json:"LastPlayedDate,omitempty"`
+	PlayedPercentage      *float64 `json:"PlayedPercentage,omitempty"`
+	UnplayedItemCount     *int     `json:"UnplayedItemCount,omitempty"`
 }
 
 // MediaStream is one video, audio or subtitle stream.
 type MediaStream struct {
-	Index                int     `json:"Index"`
-	Type                 string  `json:"Type"` // Video | Audio | Subtitle | EmbeddedImage
-	Codec                string  `json:"Codec"`
-	Language             string  `json:"Language"`
-	Title                string  `json:"Title"`
-	DisplayTitle         string  `json:"DisplayTitle"`
-	IsDefault            bool    `json:"IsDefault"`
-	IsForced             bool    `json:"IsForced"`
-	IsExternal           bool    `json:"IsExternal"`
-	IsTextSubtitleStream bool    `json:"IsTextSubtitleStream"`
-	IsHearingImpaired    bool    `json:"IsHearingImpaired"`
-	Width                int     `json:"Width"`
-	Height               int     `json:"Height"`
-	Channels             int     `json:"Channels"`
-	ChannelLayout        string  `json:"ChannelLayout"`
-	BitRate              int64   `json:"BitRate"`
-	VideoRange           string  `json:"VideoRange"`
-	VideoRangeType       string  `json:"VideoRangeType"`
-	RealFrameRate        float64 `json:"RealFrameRate"`
-	DeliveryMethod       string  `json:"DeliveryMethod"`
-	DeliveryURL          string  `json:"DeliveryUrl"`
-	Path                 string  `json:"Path"` // external subtitle files
+	Index                  int     `json:"Index"`
+	Type                   string  `json:"Type"` // Video | Audio | Subtitle | EmbeddedImage
+	Codec                  string  `json:"Codec,omitempty"`
+	Language               string  `json:"Language,omitempty"`
+	Title                  string  `json:"Title,omitempty"`
+	DisplayTitle           string  `json:"DisplayTitle,omitempty"`
+	IsInterlaced           bool    `json:"IsInterlaced"`
+	IsDefault              bool    `json:"IsDefault"`
+	IsForced               bool    `json:"IsForced"`
+	IsExternal             bool    `json:"IsExternal"`
+	IsTextSubtitleStream   bool    `json:"IsTextSubtitleStream"`
+	SupportsExternalStream bool    `json:"SupportsExternalStream"`
+	IsHearingImpaired      bool    `json:"IsHearingImpaired"`
+	IsOriginal             bool    `json:"IsOriginal"`
+	Width                  int     `json:"Width,omitempty"`
+	Height                 int     `json:"Height,omitempty"`
+	Channels               int     `json:"Channels,omitempty"`
+	ChannelLayout          string  `json:"ChannelLayout,omitempty"`
+	BitRate                int64   `json:"BitRate,omitempty"`
+	VideoRange             string  `json:"VideoRange"`
+	VideoRangeType         string  `json:"VideoRangeType"`
+	AudioSpatialFormat     string  `json:"AudioSpatialFormat"`
+	RealFrameRate          float64 `json:"RealFrameRate,omitempty"`
+	DeliveryMethod         string  `json:"DeliveryMethod,omitempty"`
+	DeliveryURL            string  `json:"DeliveryUrl,omitempty"`
+	Path                   string  `json:"Path,omitempty"` // external subtitle files
 }
 
 // MediaSource is one playable version of an item.
 type MediaSource struct {
-	ID                         string        `json:"Id"`
-	Name                       string        `json:"Name"`
-	Container                  string        `json:"Container"`
-	Size                       int64         `json:"Size"`
-	Bitrate                    int64         `json:"Bitrate"`
-	RunTimeTicks               int64         `json:"RunTimeTicks"`
-	ETag                       string        `json:"ETag"`
-	MediaStreams               []MediaStream `json:"MediaStreams"`
-	SupportsDirectPlay         bool          `json:"SupportsDirectPlay"`
-	SupportsDirectStream       bool          `json:"SupportsDirectStream"`
-	SupportsTranscoding        bool          `json:"SupportsTranscoding"`
-	TranscodingURL             string        `json:"TranscodingUrl"`
-	TranscodingSubProtocol     string        `json:"TranscodingSubProtocol"`
-	TranscodingContainer       string        `json:"TranscodingContainer"`
-	DefaultAudioStreamIndex    *int          `json:"DefaultAudioStreamIndex"`
-	DefaultSubtitleStreamIndex *int          `json:"DefaultSubtitleStreamIndex"`
+	Protocol                            string        `json:"Protocol"`
+	ID                                  string        `json:"Id"`
+	Path                                string        `json:"Path,omitempty"`
+	Type                                string        `json:"Type"`
+	Container                           string        `json:"Container,omitempty"`
+	Size                                int64         `json:"Size,omitempty"`
+	Name                                string        `json:"Name,omitempty"`
+	IsRemote                            bool          `json:"IsRemote"`
+	ETag                                string        `json:"ETag,omitempty"`
+	RunTimeTicks                        int64         `json:"RunTimeTicks,omitempty"`
+	ReadAtNativeFramerate               bool          `json:"ReadAtNativeFramerate"`
+	IgnoreDts                           bool          `json:"IgnoreDts"`
+	IgnoreIndex                         bool          `json:"IgnoreIndex"`
+	GenPtsInput                         bool          `json:"GenPtsInput"`
+	SupportsTranscoding                 bool          `json:"SupportsTranscoding"`
+	SupportsDirectStream                bool          `json:"SupportsDirectStream"`
+	SupportsDirectPlay                  bool          `json:"SupportsDirectPlay"`
+	IsInfiniteStream                    bool          `json:"IsInfiniteStream"`
+	UseMostCompatibleTranscodingProfile bool          `json:"UseMostCompatibleTranscodingProfile"`
+	RequiresOpening                     bool          `json:"RequiresOpening"`
+	RequiresClosing                     bool          `json:"RequiresClosing"`
+	RequiresLooping                     bool          `json:"RequiresLooping"`
+	SupportsProbing                     bool          `json:"SupportsProbing"`
+	Bitrate                             int64         `json:"Bitrate,omitempty"`
+	MediaStreams                        []MediaStream `json:"MediaStreams"`
+	TranscodingURL                      string        `json:"TranscodingUrl,omitempty"`
+	TranscodingSubProtocol              string        `json:"TranscodingSubProtocol"`
+	TranscodingContainer                string        `json:"TranscodingContainer,omitempty"`
+	DefaultAudioStreamIndex             *int          `json:"DefaultAudioStreamIndex,omitempty"`
+	DefaultSubtitleStreamIndex          *int          `json:"DefaultSubtitleStreamIndex,omitempty"`
+	HasSegments                         bool          `json:"HasSegments"`
 }
 
 // NameID is a studio or a genre item.
@@ -446,60 +467,62 @@ type Trickplay struct {
 	TileHeight     int `json:"TileHeight"`
 	ThumbnailCount int `json:"ThumbnailCount"`
 	Interval       int `json:"Interval"`
+	Bandwidth      int `json:"Bandwidth"`
 }
 
 // Item is the part of BaseItemDto Pocket Watch uses.
 type Item struct {
 	ID                      string                          `json:"Id"`
 	Name                    string                          `json:"Name"`
-	OriginalTitle           string                          `json:"OriginalTitle"`
-	SortName                string                          `json:"SortName"`
-	Type                    string                          `json:"Type"` // Movie | Series | Season | Episode | BoxSet | Person | CollectionFolder …
+	OriginalTitle           string                          `json:"OriginalTitle,omitempty"`
+	SortName                string                          `json:"SortName,omitempty"`
+	Type                    string                          `json:"Type"`      // Movie | Series | Season | Episode | BoxSet | Person | CollectionFolder …
+	MediaType               string                          `json:"MediaType"` // Video | Unknown
 	IsFolder                bool                            `json:"IsFolder"`
-	CollectionType          string                          `json:"CollectionType"`
-	LocationType            string                          `json:"LocationType"` // Virtual = missing episode
-	ProductionYear          int                             `json:"ProductionYear"`
-	PremiereDate            string                          `json:"PremiereDate"`
-	EndDate                 string                          `json:"EndDate"`
-	DateCreated             string                          `json:"DateCreated"`
-	Status                  string                          `json:"Status"` // Continuing | Ended
-	OfficialRating          string                          `json:"OfficialRating"`
-	CommunityRating         float64                         `json:"CommunityRating"`
-	CriticRating            float64                         `json:"CriticRating"`
-	RunTimeTicks            int64                           `json:"RunTimeTicks"`
-	Overview                string                          `json:"Overview"`
-	Taglines                []string                        `json:"Taglines"`
-	Genres                  []string                        `json:"Genres"`
-	Studios                 []NameID                        `json:"Studios"`
-	People                  []Person                        `json:"People"`
-	ProviderIDs             map[string]string               `json:"ProviderIds"`
-	SeriesID                string                          `json:"SeriesId"`
-	SeriesName              string                          `json:"SeriesName"`
-	SeasonID                string                          `json:"SeasonId"`
-	SeasonName              string                          `json:"SeasonName"`
-	IndexNumber             *int                            `json:"IndexNumber"`
-	IndexNumberEnd          *int                            `json:"IndexNumberEnd"`
-	ParentIndexNumber       *int                            `json:"ParentIndexNumber"`
-	ChildCount              int                             `json:"ChildCount"`
-	RecursiveItemCount      int                             `json:"RecursiveItemCount"`
-	ImageTags               map[string]string               `json:"ImageTags"`
-	BackdropImageTags       []string                        `json:"BackdropImageTags"`
-	ParentBackdropItemID    string                          `json:"ParentBackdropItemId"`
-	ParentBackdropImageTags []string                        `json:"ParentBackdropImageTags"`
-	ParentThumbItemID       string                          `json:"ParentThumbItemId"`
-	ParentThumbImageTag     string                          `json:"ParentThumbImageTag"`
-	ParentLogoItemID        string                          `json:"ParentLogoItemId"`
-	ParentLogoImageTag      string                          `json:"ParentLogoImageTag"`
-	SeriesPrimaryImageTag   string                          `json:"SeriesPrimaryImageTag"`
-	PrimaryImageAspectRatio float64                         `json:"PrimaryImageAspectRatio"`
-	UserData                *UserData                       `json:"UserData"`
-	MediaSources            []MediaSource                   `json:"MediaSources"`
-	Chapters                []Chapter                       `json:"Chapters"`
-	RemoteTrailers          []struct{ URL, Name string }    `json:"RemoteTrailers"`
-	LocalTrailerCount       int                             `json:"LocalTrailerCount"`
-	Trickplay               map[string]map[string]Trickplay `json:"Trickplay"`
-	AirDays                 []string                        `json:"AirDays"`
-	AirTime                 string                          `json:"AirTime"`
+	CollectionType          string                          `json:"CollectionType,omitempty"`
+	LocationType            string                          `json:"LocationType,omitempty"` // Virtual = missing episode
+	ProductionYear          int                             `json:"ProductionYear,omitempty"`
+	PremiereDate            string                          `json:"PremiereDate,omitempty"`
+	EndDate                 string                          `json:"EndDate,omitempty"`
+	DateCreated             string                          `json:"DateCreated,omitempty"`
+	Status                  string                          `json:"Status,omitempty"` // Continuing | Ended
+	OfficialRating          string                          `json:"OfficialRating,omitempty"`
+	CommunityRating         float64                         `json:"CommunityRating,omitempty"`
+	CriticRating            float64                         `json:"CriticRating,omitempty"`
+	RunTimeTicks            int64                           `json:"RunTimeTicks,omitempty"`
+	Overview                string                          `json:"Overview,omitempty"`
+	Taglines                []string                        `json:"Taglines,omitempty"`
+	Genres                  []string                        `json:"Genres,omitempty"`
+	Studios                 []NameID                        `json:"Studios,omitempty"`
+	People                  []Person                        `json:"People,omitempty"`
+	ProviderIDs             map[string]string               `json:"ProviderIds,omitempty"`
+	SeriesID                string                          `json:"SeriesId,omitempty"`
+	SeriesName              string                          `json:"SeriesName,omitempty"`
+	SeasonID                string                          `json:"SeasonId,omitempty"`
+	SeasonName              string                          `json:"SeasonName,omitempty"`
+	IndexNumber             *int                            `json:"IndexNumber,omitempty"`
+	IndexNumberEnd          *int                            `json:"IndexNumberEnd,omitempty"`
+	ParentIndexNumber       *int                            `json:"ParentIndexNumber,omitempty"`
+	ChildCount              int                             `json:"ChildCount,omitempty"`
+	RecursiveItemCount      int                             `json:"RecursiveItemCount,omitempty"`
+	ImageTags               map[string]string               `json:"ImageTags,omitempty"`
+	BackdropImageTags       []string                        `json:"BackdropImageTags,omitempty"`
+	ParentBackdropItemID    string                          `json:"ParentBackdropItemId,omitempty"`
+	ParentBackdropImageTags []string                        `json:"ParentBackdropImageTags,omitempty"`
+	ParentThumbItemID       string                          `json:"ParentThumbItemId,omitempty"`
+	ParentThumbImageTag     string                          `json:"ParentThumbImageTag,omitempty"`
+	ParentLogoItemID        string                          `json:"ParentLogoItemId,omitempty"`
+	ParentLogoImageTag      string                          `json:"ParentLogoImageTag,omitempty"`
+	SeriesPrimaryImageTag   string                          `json:"SeriesPrimaryImageTag,omitempty"`
+	PrimaryImageAspectRatio float64                         `json:"PrimaryImageAspectRatio,omitempty"`
+	UserData                *UserData                       `json:"UserData,omitempty"`
+	MediaSources            []MediaSource                   `json:"MediaSources,omitempty"`
+	Chapters                []Chapter                       `json:"Chapters,omitempty"`
+	RemoteTrailers          []struct{ URL, Name string }    `json:"RemoteTrailers,omitempty"`
+	LocalTrailerCount       int                             `json:"LocalTrailerCount,omitempty"`
+	Trickplay               map[string]map[string]Trickplay `json:"Trickplay,omitempty"`
+	AirDays                 []string                        `json:"AirDays,omitempty"`
+	AirTime                 string                          `json:"AirTime,omitempty"`
 }
 
 // Ticks per second.
@@ -624,9 +647,18 @@ func (c *Client) SaveUserData(ctx context.Context, id string, data map[string]an
 
 // Counts is /Items/Counts.
 type Counts struct {
-	MovieCount   int `json:"MovieCount"`
-	SeriesCount  int `json:"SeriesCount"`
-	EpisodeCount int `json:"EpisodeCount"`
+	MovieCount      int `json:"MovieCount"`
+	SeriesCount     int `json:"SeriesCount"`
+	EpisodeCount    int `json:"EpisodeCount"`
+	ArtistCount     int `json:"ArtistCount"`
+	ProgramCount    int `json:"ProgramCount"`
+	TrailerCount    int `json:"TrailerCount"`
+	SongCount       int `json:"SongCount"`
+	AlbumCount      int `json:"AlbumCount"`
+	MusicVideoCount int `json:"MusicVideoCount"`
+	BoxSetCount     int `json:"BoxSetCount"`
+	BookCount       int `json:"BookCount"`
+	ItemCount       int `json:"ItemCount"`
 }
 
 // Counts reads how many films, shows and episodes the person can see.
@@ -640,8 +672,8 @@ func (c *Client) Counts(ctx context.Context) (*Counts, error) {
 // PlaybackInfo is the server's answer about how to play an item.
 type PlaybackInfo struct {
 	MediaSources  []MediaSource `json:"MediaSources"`
-	PlaySessionID string        `json:"PlaySessionId"`
-	ErrorCode     string        `json:"ErrorCode"`
+	PlaySessionID string        `json:"PlaySessionId,omitempty"`
+	ErrorCode     string        `json:"ErrorCode,omitempty"`
 }
 
 // PlaybackInfo asks how an item can be played on a device with this profile.
@@ -675,6 +707,8 @@ func (c *Client) StopEncoding(ctx context.Context, playSessionID string) error {
 
 // Segment is an intro, recap, credits… mark (Jellyfin 10.10+, from a plugin such as Intro Skipper).
 type Segment struct {
+	ID         string `json:"Id"`
+	ItemID     string `json:"ItemId"`
 	Type       string `json:"Type"` // Intro | Outro | Recap | Preview | Commercial | Unknown
 	StartTicks int64  `json:"StartTicks"`
 	EndTicks   int64  `json:"EndTicks"`
