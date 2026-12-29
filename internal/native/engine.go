@@ -567,7 +567,7 @@ func (e *Engine) scanShowsRoot(ctx context.Context, sourceID, root string, exist
 		keep[seriesID] = true
 
 		seriesInfo, _ := entry.Info()
-		seriesItem, seriesPeople := e.buildSeriesItem(ctx, sourceID, seriesID, seriesDir, entry.Name(), seriesInfo, tmdb)
+		seriesItem, seriesPeople, tvData := e.buildSeriesItem(ctx, sourceID, seriesID, seriesDir, entry.Name(), seriesInfo, tmdb)
 		if err := e.store.UpsertNativeItem(ctx, seriesItem); err != nil {
 			e.log.Warn("upsert series", "dir", seriesDir, "err", err)
 			continue
@@ -609,12 +609,16 @@ func (e *Engine) scanShowsRoot(ctx context.Context, sourceID, root string, exist
 
 			if prev, ok := existing[p]; ok && prev.ID == epID && prev.FileSize == info.Size() && prev.ModTime == info.ModTime().Unix() {
 				if cur, err := e.store.GetNativeItem(ctx, epID); err == nil {
+					if applyTVMazeEpisodeMetadata(tvData, cur) {
+						_ = e.store.UpsertNativeItem(ctx, cur)
+					}
 					e.refreshExternalSubs(ctx, cur)
 					continue
 				}
 			}
 
 			epItem := e.buildEpisodeItem(ctx, sourceID, epID, seriesItem, seasonID, sNum, eNum, eEnd, epTitle, p, rel, info, tmdb)
+			applyTVMazeEpisodeMetadata(tvData, epItem)
 			if err := e.store.UpsertNativeItem(ctx, epItem); err != nil {
 				e.log.Warn("upsert episode", "path", p, "err", err)
 			} else {
@@ -631,6 +635,9 @@ func (e *Engine) scanShowsRoot(ctx context.Context, sourceID, root string, exist
 			}
 			sn := sNum
 			sPoster := DiscoverSeasonArtwork(seriesDir, sDir, sNum)
+			if sPoster == "" {
+				sPoster = e.tvmazeSeasonPoster(ctx, tvData, seriesItem.ID, sNum)
+			}
 			if sPoster == "" {
 				sPoster = seriesItem.PosterPath
 			}
@@ -655,7 +662,7 @@ func (e *Engine) scanShowsRoot(ctx context.Context, sourceID, root string, exist
 	return epCount, nil
 }
 
-func (e *Engine) buildSeriesItem(ctx context.Context, sourceID, id, dir, dirName string, info os.FileInfo, tmdb *tmdbClient) (*store.NativeItem, []store.NativePerson) {
+func (e *Engine) buildSeriesItem(ctx context.Context, sourceID, id, dir, dirName string, info os.FileInfo, tmdb *tmdbClient) (*store.NativeItem, []store.NativePerson, *tvmazeShow) {
 	title, yr := ParseTitleYear(dirName)
 	if title == "" {
 		title = dirName
@@ -690,12 +697,10 @@ func (e *Engine) buildSeriesItem(ctx context.Context, sourceID, id, dir, dirName
 			people = tp
 		}
 	}
-	// Free zero-config TVMaze fallback for shows without local artwork or a TMDB key.
-	if it.PosterPath == "" || it.BackdropPath == "" || it.Overview == "" {
-		e.enrichSeriesTVMaze(ctx, it)
-	}
+	// Free zero-config TVMaze metadata & official artwork bundle (show + seasons + episodes).
+	tvData := e.enrichSeriesTVMaze(ctx, it)
 	it.ImageTag = imageTagFor(it.PosterPath, it.BackdropPath, it.ThumbPath, it.LogoPath)
-	return it, people
+	return it, people, tvData
 }
 
 func (e *Engine) buildEpisodeItem(ctx context.Context, sourceID, id string, series *store.NativeItem, seasonID string, sNum, eNum, eEnd int, epTitle, path, rel string, info os.FileInfo, tmdb *tmdbClient) *store.NativeItem {

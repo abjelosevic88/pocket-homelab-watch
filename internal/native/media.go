@@ -52,6 +52,9 @@ func (e *Engine) ServeImage(w http.ResponseWriter, r *http.Request, id, imgType 
 	case "primary":
 		if it.Type == "Episode" {
 			path = it.ThumbPath
+			if path == "" {
+				path = e.ensureTVMazeEpisodeThumb(ctx, it)
+			}
 			if path == "" && it.Path != "" && e.ffmpegBin != "" {
 				path = e.ensureEpisodeThumb(ctx, it.ID, it.Path, it.RunTimeTicks)
 			}
@@ -68,6 +71,9 @@ func (e *Engine) ServeImage(w http.ResponseWriter, r *http.Request, id, imgType 
 		}
 	case "thumb", "banner", "art":
 		path = it.ThumbPath
+		if path == "" && it.Type == "Episode" {
+			path = e.ensureTVMazeEpisodeThumb(ctx, it)
+		}
 		if path == "" {
 			path = it.BackdropPath
 		}
@@ -297,11 +303,11 @@ func (e *Engine) ensureEpisodeThumb(ctx context.Context, itemID, videoPath strin
 	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 {
 		return dst
 	}
-	seekSec := 120
+	seekSec := 300
 	if rt := int(runtimeTicks / jellyfin.Ticks); rt > 30 {
-		seekSec = rt / 10
-		if seekSec > 300 {
-			seekSec = 300
+		seekSec = rt / 4
+		if seekSec > 600 {
+			seekSec = 600
 		}
 	}
 	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
