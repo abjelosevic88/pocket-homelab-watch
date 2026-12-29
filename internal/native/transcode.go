@@ -368,7 +368,9 @@ func (e *Engine) DecidePlayback(it *store.NativeItem, rawBody map[string]any) (*
 		plan.SourceVideo = *videoStream
 	}
 
-	if !canDirect && e.ffmpegBin != "" {
+	if canDirect {
+		e.registerDirectSession(playSessionID, it.ID)
+	} else if e.ffmpegBin != "" {
 		e.registerTranscode(plan)
 	}
 
@@ -557,6 +559,40 @@ type TranscodeSession struct {
 	lastAccess time.Time
 	hwFailed   bool
 	closed     bool
+}
+
+func (e *Engine) registerDirectSession(playSessionID, itemID string) {
+	e.tcMu.Lock()
+	defer e.tcMu.Unlock()
+	if e.directSessions == nil {
+		e.directSessions = map[string]directSession{}
+	}
+	now := time.Now()
+	for k, v := range e.directSessions {
+		if now.After(v.expires) {
+			delete(e.directSessions, k)
+		}
+	}
+	e.directSessions[playSessionID] = directSession{itemID: itemID, expires: now.Add(6 * time.Hour)}
+}
+
+// ValidDirectSession reports whether playSessionID was issued by PlaybackInfo for itemID.
+// Jellyfin clients (Wholphin/ExoPlayer) fetch /Videos/{id}/stream?static=true&playSessionId=...
+// without an Authorization header, relying on the 128-bit playSessionId capability token.
+func (e *Engine) ValidDirectSession(playSessionID, itemID string) bool {
+	if playSessionID == "" || itemID == "" {
+		return false
+	}
+	e.tcMu.Lock()
+	defer e.tcMu.Unlock()
+	ds, ok := e.directSessions[playSessionID]
+	if !ok || time.Now().After(ds.expires) || ds.itemID != itemID {
+		return false
+	}
+	// Refresh sliding expiry while playback continues (long movies / paused sessions).
+	ds.expires = time.Now().Add(6 * time.Hour)
+	e.directSessions[playSessionID] = ds
+	return true
 }
 
 func (e *Engine) registerTranscode(plan TranscodePlan) *TranscodeSession {

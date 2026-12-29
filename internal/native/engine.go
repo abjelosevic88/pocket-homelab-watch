@@ -64,8 +64,14 @@ type Engine struct {
 	subMu    sync.Mutex
 	subLocks map[string]*sync.Mutex
 
-	tcMu       sync.Mutex
-	transcodes map[string]*TranscodeSession
+	tcMu           sync.Mutex
+	transcodes     map[string]*TranscodeSession
+	directSessions map[string]directSession // playSessionID -> authorized DirectPlay item
+}
+
+type directSession struct {
+	itemID  string
+	expires time.Time
 }
 
 // New creates a built-in Pocket Watch media engine.
@@ -88,21 +94,22 @@ func New(st *store.Store, opts Options) *Engine {
 	_ = os.MkdirAll(tcDir, 0o755)
 
 	e := &Engine{
-		store:        st,
-		log:          log,
-		moviesDir:    strings.TrimRight(opts.MoviesDir, "/"),
-		showsDir:     strings.TrimRight(opts.ShowsDir, "/"),
-		dataDir:      opts.DataDir,
-		artDir:       artDir,
-		subsDir:      subsDir,
-		trickplayDir: tpDir,
-		transcodeDir: tcDir,
-		ffmpegBin:    findBinary(opts.FFmpegPath, "/usr/lib/jellyfin-ffmpeg/ffmpeg", "ffmpeg"),
-		ffprobeBin:   findBinary(opts.FFprobePath, "/usr/lib/jellyfin-ffmpeg/ffprobe", "ffprobe"),
-		tmdbKeyFunc:  opts.TMDBKeyFunc,
-		hwAccelFunc:  opts.HWAccelFunc,
-		subLocks:     map[string]*sync.Mutex{},
-		transcodes:   map[string]*TranscodeSession{},
+		store:          st,
+		log:            log,
+		moviesDir:      strings.TrimRight(opts.MoviesDir, "/"),
+		showsDir:       strings.TrimRight(opts.ShowsDir, "/"),
+		dataDir:        opts.DataDir,
+		artDir:         artDir,
+		subsDir:        subsDir,
+		trickplayDir:   tpDir,
+		transcodeDir:   tcDir,
+		ffmpegBin:      findBinary(opts.FFmpegPath, "/usr/lib/jellyfin-ffmpeg/ffmpeg", "ffmpeg"),
+		ffprobeBin:     findBinary(opts.FFprobePath, "/usr/lib/jellyfin-ffmpeg/ffprobe", "ffprobe"),
+		tmdbKeyFunc:    opts.TMDBKeyFunc,
+		hwAccelFunc:    opts.HWAccelFunc,
+		subLocks:       map[string]*sync.Mutex{},
+		transcodes:     map[string]*TranscodeSession{},
+		directSessions: map[string]directSession{},
 	}
 	e.hwInfo = DetectHWAccel(e.ffmpegBin, opts.HWAccel)
 	log.Info("pocket watch native engine ready",

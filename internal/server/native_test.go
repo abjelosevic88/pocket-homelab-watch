@@ -286,6 +286,27 @@ func TestNativeLibraryIsolationPlaybackAndGateway(t *testing.T) {
 	if gwSeasonsRec.Code != 200 || len(gwSeasons.Items) != 1 || gwSeasons.Items[0].Type != "Season" {
 		t.Fatalf("camelCase seasons query: %d len=%d body=%s", gwSeasonsRec.Code, len(gwSeasons.Items), gwSeasonsRec.Body.String())
 	}
+	// Wholphin DirectPlay flow: PlaybackInfo mints playSessionId -> ExoPlayer streams /Videos/{id}/stream without Authorization header.
+	piReq := httptest.NewRequest("POST", "/jellyfin/Items/"+hyphMovieID+"/PlaybackInfo", bytes.NewReader([]byte(`{"EnableDirectPlay":true}`)))
+	piReq.Header.Set("X-Emby-Token", authOut.AccessToken)
+	piRec := httptest.NewRecorder()
+	h.ServeHTTP(piRec, piReq)
+	var piOut jellyfin.PlaybackInfo
+	_ = json.Unmarshal(piRec.Body.Bytes(), &piOut)
+	if piRec.Code != 200 || piOut.PlaySessionID == "" || len(piOut.MediaSources) == 0 || !piOut.MediaSources[0].SupportsDirectPlay {
+		t.Fatalf("gateway PlaybackInfo: %d %s", piRec.Code, piRec.Body.String())
+	}
+	dpRec := httptest.NewRecorder()
+	h.ServeHTTP(dpRec, httptest.NewRequest("GET", "/jellyfin/Videos/"+hyphMovieID+"/stream?static=true&playSessionId="+piOut.PlaySessionID+"&mediaSourceId="+movieID, nil))
+	if dpRec.Code != 200 || dpRec.Body.String() != "fake-mp4-data-for-range-test" {
+		t.Fatalf("gateway DirectPlay with playSessionId: %d %q", dpRec.Code, dpRec.Body.String())
+	}
+	// Wrong/missing playSessionId must still return 401.
+	dpBadRec := httptest.NewRecorder()
+	h.ServeHTTP(dpBadRec, httptest.NewRequest("GET", "/jellyfin/Videos/"+hyphMovieID+"/stream?static=true&playSessionId=invalid", nil))
+	if dpBadRec.Code != 401 {
+		t.Fatalf("gateway DirectPlay with invalid playSessionId should be 401, got %d", dpBadRec.Code)
+	}
 
 	// 6b. Quick Connect flow for Wholphin / Android TV (including passwordless Pocket Core SSO users!).
 	qcEnabledRec := httptest.NewRecorder()

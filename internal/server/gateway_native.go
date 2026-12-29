@@ -133,6 +133,18 @@ func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, pat
 			}
 			return true
 		}
+		// Wholphin/ExoPlayer fetches DirectPlay streams (/Videos/{id}/stream?static=true&playSessionId=...)
+		// without an Authorization header, passing the 128-bit playSessionId minted by PlaybackInfo.
+		if m := reGWVideoStream.FindStringSubmatch(path); m != nil {
+			q := normQueryUUIDs(r.URL.Query())
+			itemID := normUUID(m[1])
+			if s.native.ValidDirectSession(q.Get("PlaySessionId"), itemID) {
+				if err := s.native.ServeDirectStream(w, r, itemID); err != nil {
+					http.NotFound(w, r)
+				}
+				return true
+			}
+		}
 	}
 	if r.Method == http.MethodGet && strings.EqualFold(path, "/System/Info/Public") {
 		if !s.nativeAvailable() {
