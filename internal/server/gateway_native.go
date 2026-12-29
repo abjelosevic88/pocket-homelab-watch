@@ -48,8 +48,12 @@ func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, pat
 		if name == "" {
 			name = "Pocket Watch"
 		}
+		localAddr := s.cfg.BaseURL
+		if localAddr != "" {
+			localAddr = strings.TrimRight(localAddr, "/") + "/jellyfin"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"LocalAddress":           s.cfg.BaseURL,
+			"LocalAddress":           localAddr,
 			"ServerName":             name,
 			"Version":                "10.10.7",
 			"ProductName":            "Pocket Watch",
@@ -57,6 +61,19 @@ func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, pat
 			"Id":                     store.NativeID("pocket-watch-server", s.cfg.DataDir),
 			"StartupWizardCompleted": true,
 		})
+		return true
+	}
+	if (r.Method == http.MethodGet || r.Method == http.MethodPost) && strings.EqualFold(path, "/System/Ping") {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write([]byte(`"Jellyfin Server"`))
+		return true
+	}
+	if r.Method == http.MethodGet && strings.EqualFold(path, "/Users/Public") {
+		writeJSON(w, http.StatusOK, []any{})
+		return true
+	}
+	if r.Method == http.MethodGet && strings.EqualFold(path, "/QuickConnect/Enabled") {
+		writeJSON(w, http.StatusOK, false)
 		return true
 	}
 	if r.Method == http.MethodGet && strings.EqualFold(path, "/Branding/Configuration") {
@@ -149,13 +166,66 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	// ---- System info ----
 	if r.Method == http.MethodGet && (strings.EqualFold(path, "/System/Info") || strings.EqualFold(path, "/System/Info/Public")) {
 		pub, _ := nb.Public(ctx)
+		localAddr := s.cfg.BaseURL
+		if localAddr != "" {
+			localAddr = strings.TrimRight(localAddr, "/") + "/jellyfin"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"Id":                     pub.ID,
+			"LocalAddress":           localAddr,
 			"ServerName":             pub.ServerName,
 			"Version":                "10.10.7",
 			"ProductName":            "Pocket Watch",
+			"OperatingSystem":        "Linux",
 			"StartupWizardCompleted": true,
 		})
+		return
+	}
+	if (r.Method == http.MethodGet || r.Method == http.MethodPost) && strings.EqualFold(path, "/System/Ping") {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write([]byte(`"Jellyfin Server"`))
+		return
+	}
+	if r.Method == http.MethodGet && strings.EqualFold(path, "/System/Endpoint") {
+		writeJSON(w, http.StatusOK, map[string]any{"IsLocal": true, "IsInNetwork": true})
+		return
+	}
+	if r.Method == http.MethodGet && strings.EqualFold(path, "/QuickConnect/Enabled") {
+		writeJSON(w, http.StatusOK, false)
+		return
+	}
+	if strings.HasPrefix(strings.ToLower(path), "/displaypreferences/") {
+		if r.Method == http.MethodGet {
+			id := strings.TrimPrefix(path, "/DisplayPreferences/")
+			writeJSON(w, http.StatusOK, map[string]any{"Id": id, "Client": q.Get("client"), "CustomPrefs": map[string]string{}})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method == http.MethodPost && (strings.EqualFold(path, "/Sessions/Capabilities") || strings.EqualFold(path, "/Sessions/Capabilities/Full") || strings.EqualFold(path, "/Sessions/Logout")) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method == http.MethodGet && strings.EqualFold(path, "/Playback/BitrateTest") {
+		sz, _ := strconv.Atoi(q.Get("Size"))
+		if sz <= 0 || sz > 10<<20 {
+			sz = 100000
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(make([]byte, sz))
+		return
+	}
+	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Movies/Recommendations") || strings.EqualFold(path, "/Localization/Options") || strings.EqualFold(path, "/Plugins")) {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasSuffix(strings.ToLower(path), "/specialfeatures") || strings.HasSuffix(strings.ToLower(path), "/localtrailers") {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	if r.Method == http.MethodGet && (strings.HasSuffix(strings.ToLower(path), "/thememedia") || strings.HasSuffix(strings.ToLower(path), "/themesongs") || strings.HasSuffix(strings.ToLower(path), "/themevideos") || strings.HasSuffix(strings.ToLower(path), "/intros")) {
+		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
 		return
 	}
 
