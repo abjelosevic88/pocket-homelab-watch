@@ -2,7 +2,14 @@ package native
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	_ "image/png"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -35,7 +42,7 @@ func (e *Engine) ServeImage(w http.ResponseWriter, r *http.Request, id, imgType 
 			if strings.HasPrefix(p.PhotoPath, "http://") || strings.HasPrefix(p.PhotoPath, "https://") {
 				return false
 			}
-			return serveImageFile(w, r, p.PhotoPath)
+			return e.serveImageFile(w, r, p.PhotoPath)
 		}
 		return false
 	}
@@ -75,10 +82,20 @@ func (e *Engine) ServeImage(w http.ResponseWriter, r *http.Request, id, imgType 
 	if path == "" {
 		return false
 	}
-	return serveImageFile(w, r, path)
+	return e.serveImageFile(w, r, path)
 }
 
-func serveImageFile(w http.ResponseWriter, r *http.Request, path string) bool {
+func (e *Engine) serveImageFile(w http.ResponseWriter, r *http.Request, path string) bool {
+	// Respect Jellyfin resize params (fillWidth, fillHeight, maxWidth, maxHeight) so
+	// Android TV / phone clients get lightweight ~25 KB thumbnails instead of 2000x3000 1.5 MB JPEGs.
+	maxW := firstPosInt(r.URL.Query(), "fillWidth", "maxWidth", "width")
+	maxH := firstPosInt(r.URL.Query(), "fillHeight", "maxHeight", "height")
+	if (maxW > 0 || maxH > 0) && e.artDir != "" {
+		if resized := e.resizedImage(path, maxW, maxH); resized != "" {
+			path = resized
+		}
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return false
@@ -88,18 +105,195 @@ func serveImageFile(w http.ResponseWriter, r *http.Request, path string) bool {
 	if err != nil || fi.IsDir() {
 		return false
 	}
+	// Use ETag (If-None-Match) instead of http.ServeContent's If-Modified-Since check,
+	// so clients with a stale If-Modified-Since from a previous 404 never receive a bogus 304.
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", path, fi.Size(), fi.ModTime().Unix())))
+	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	w.Header().Set("ETag", etag)
 	if r.URL.Query().Get("tag") != "" {
-		w.Header().Set("Cache-Control", "private, max-age=2592000, immutable")
+		w.Header().Set("Cache-Control", "public, max-age=2592000, immutable")
 	} else {
-		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.Header().Set("Cache-Control", "public, max-age=3600")
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, filepath.Base(path), fi.ModTime(), f)
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	ct := "image/jpeg"
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png":
+		ct = "image/png"
+	case ".webp":
+		ct = "image/webp"
+	case ".svg":
+		ct = "image/svg+xml"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return true
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
 	return true
 }
 
+func firstPosInt(q map[string][]string, keys ...string) int {
+	for _, want := range keys {
+		for k, vs := range q {
+			if strings.EqualFold(k, want) && len(vs) > 0 {
+				if n, err := strconv.Atoi(vs[0]); err == nil && n > 0 {
+					return n
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func (e *Engine) resizedImage(srcPath string, maxW, maxH int) string {
+	ext := strings.ToLower(filepath.Ext(srcPath))
+	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" {
+		return ""
+	}
+	fi, err := os.Stat(srcPath)
+	if err != nil || fi.Size() < 64*1024 {
+		// Already tiny (<64 KB), serve directly without re-encoding.
+		return ""
+	}
+	// Bucket sizes to avoid unbounded cache entries (round up to nearest 64px, cap at 1920).
+	bucket := func(v int) int {
+		if v <= 0 {
+			return 0
+		}
+		if v > 1920 {
+			v = 1920
+		}
+		return ((v + 63) / 64) * 64
+	}
+	bw, bh := bucket(maxW), bucket(maxH)
+	keySum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d|%dx%d", srcPath, fi.Size(), fi.ModTime().Unix(), bw, bh)))
+	cacheDir := filepath.Join(e.artDir, "resized")
+	dst := filepath.Join(cacheDir, hex.EncodeToString(keySum[:12])+".jpg")
+	if dfi, err := os.Stat(dst); err == nil && dfi.Size() > 0 {
+		return dst
+	}
+
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return ""
+	}
+	img, _, err := image.Decode(f)
+	_ = f.Close()
+	if err != nil {
+		return ""
+	}
+	sb := img.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	if sw <= 0 || sh <= 0 {
+		return ""
+	}
+	// Compute target dimensions preserving aspect ratio (never upscale).
+	tw, th := sw, sh
+	if bw > 0 && tw > bw {
+		th = th * bw / tw
+		tw = bw
+	}
+	if bh > 0 && th > bh {
+		tw = tw * bh / th
+		th = bh
+	}
+	if tw >= sw && th >= sh {
+		return ""
+	}
+	if tw < 16 {
+		tw = 16
+	}
+	if th < 16 {
+		th = 16
+	}
+
+	out := downscaleBilinear(img, tw, th)
+	_ = os.MkdirAll(cacheDir, 0o755)
+	tmp := dst + ".tmp"
+	of, err := os.Create(tmp)
+	if err != nil {
+		return ""
+	}
+	err = jpeg.Encode(of, out, &jpeg.Options{Quality: 85})
+	_ = of.Close()
+	if err != nil {
+		_ = os.Remove(tmp)
+		return ""
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return ""
+	}
+	return dst
+}
+
+func downscaleBilinear(src image.Image, tw, th int) *image.RGBA {
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, tw, th))
+	xRatio := float64(sw) / float64(tw)
+	yRatio := float64(sh) / float64(th)
+	for y := 0; y < th; y++ {
+		sy := (float64(y)+0.5)*yRatio - 0.5
+		if sy < 0 {
+			sy = 0
+		}
+		y0 := int(sy)
+		y1 := y0 + 1
+		if y1 >= sh {
+			y1 = sh - 1
+		}
+		wy := sy - float64(y0)
+		for x := 0; x < tw; x++ {
+			sx := (float64(x)+0.5)*xRatio - 0.5
+			if sx < 0 {
+				sx = 0
+			}
+			x0 := int(sx)
+			x1 := x0 + 1
+			if x1 >= sw {
+				x1 = sw - 1
+			}
+			wx := sx - float64(x0)
+
+			c00 := color.RGBAModel.Convert(src.At(sb.Min.X+x0, sb.Min.Y+y0)).(color.RGBA)
+			c10 := color.RGBAModel.Convert(src.At(sb.Min.X+x1, sb.Min.Y+y0)).(color.RGBA)
+			c01 := color.RGBAModel.Convert(src.At(sb.Min.X+x0, sb.Min.Y+y1)).(color.RGBA)
+			c11 := color.RGBAModel.Convert(src.At(sb.Min.X+x1, sb.Min.Y+y1)).(color.RGBA)
+
+			blend := func(a, b, c, d uint8) uint8 {
+				top := float64(a)*(1-wx) + float64(b)*wx
+				bot := float64(c)*(1-wx) + float64(d)*wx
+				v := top*(1-wy) + bot*wy + 0.5
+				if v < 0 {
+					return 0
+				}
+				if v > 255 {
+					return 255
+				}
+				return uint8(v)
+			}
+			dst.SetRGBA(x, y, color.RGBA{
+				R: blend(c00.R, c10.R, c01.R, c11.R),
+				G: blend(c00.G, c10.G, c01.G, c11.G),
+				B: blend(c00.B, c10.B, c01.B, c11.B),
+				A: 255,
+			})
+		}
+	}
+	return dst
+}
+
 func (e *Engine) ensureEpisodeThumb(ctx context.Context, itemID, videoPath string, runtimeTicks int64) string {
-	dst := filepath.Join(e.artDir, itemID+"_still.jpg")
+	dst := filepath.Join(e.artDir, itemID+"_still16x9.jpg")
 	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 {
 		return dst
 	}
@@ -113,12 +307,14 @@ func (e *Engine) ensureEpisodeThumb(ctx context.Context, itemID, videoPath strin
 	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	tmp := dst + ".tmp.jpg"
+	// Scale & center-crop to exact 16:9 (640x360) with square pixels so CinemaScope
+	// episodes never appear vertically stretched in 16:9 TV/web episode cards.
 	cmd := exec.CommandContext(tctx, e.ffmpegBin,
 		"-hide_banner", "-loglevel", "error",
 		"-ss", strconv.Itoa(seekSec),
 		"-i", videoPath,
 		"-vframes", "1",
-		"-vf", "scale=640:-2",
+		"-vf", "scale=640:360:force_original_aspect_ratio=increase,crop=640:360,setsar=1",
 		"-q:v", "4",
 		"-y", tmp,
 	)

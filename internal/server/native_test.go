@@ -275,6 +275,17 @@ func TestNativeLibraryIsolationPlaybackAndGateway(t *testing.T) {
 	if gwItemRec.Code != 200 || !strings.Contains(gwItemRec.Body.String(), "Arrival") {
 		t.Fatalf("hyphenated gateway item: %d %s", gwItemRec.Code, gwItemRec.Body.String())
 	}
+	// CamelCase + hyphenated parentId + includeItemTypes (exact query Wholphin sends for show seasons).
+	hyphShowID := showID[:8] + "-" + showID[8:12] + "-" + showID[12:16] + "-" + showID[16:20] + "-" + showID[20:]
+	gwSeasonsReq := httptest.NewRequest("GET", "/jellyfin/Items?startIndex=0&limit=20&parentId="+hyphShowID+"&includeItemTypes=Season&sortBy=IndexNumber&sortOrder=Ascending", nil)
+	gwSeasonsReq.Header.Set("X-Emby-Token", authOut.AccessToken)
+	gwSeasonsRec := httptest.NewRecorder()
+	h.ServeHTTP(gwSeasonsRec, gwSeasonsReq)
+	var gwSeasons jellyfin.Items
+	_ = json.Unmarshal(gwSeasonsRec.Body.Bytes(), &gwSeasons)
+	if gwSeasonsRec.Code != 200 || len(gwSeasons.Items) != 1 || gwSeasons.Items[0].Type != "Season" {
+		t.Fatalf("camelCase seasons query: %d len=%d body=%s", gwSeasonsRec.Code, len(gwSeasons.Items), gwSeasonsRec.Body.String())
+	}
 
 	// 6b. Quick Connect flow for Wholphin / Android TV (including passwordless Pocket Core SSO users!).
 	qcEnabledRec := httptest.NewRecorder()

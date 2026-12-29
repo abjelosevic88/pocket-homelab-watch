@@ -690,6 +690,10 @@ func (e *Engine) buildSeriesItem(ctx context.Context, sourceID, id, dir, dirName
 			people = tp
 		}
 	}
+	// Free zero-config TVMaze fallback for shows without local artwork or a TMDB key.
+	if it.PosterPath == "" || it.BackdropPath == "" || it.Overview == "" {
+		e.enrichSeriesTVMaze(ctx, it)
+	}
 	it.ImageTag = imageTagFor(it.PosterPath, it.BackdropPath, it.ThumbPath, it.LogoPath)
 	return it, people
 }

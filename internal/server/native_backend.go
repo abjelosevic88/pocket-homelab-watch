@@ -883,7 +883,7 @@ func (b *nativeBackend) toJFItem(
 	people []store.NativePerson,
 	full bool,
 ) jellyfin.Item {
-	tag := firstNonEmpty(it.ImageTag, "1")
+	tag := "v2" + firstNonEmpty(it.ImageTag, "1")
 	imgTags := map[string]string{}
 	var backdropTags []string
 	if it.Type == "Episode" {
@@ -957,11 +957,11 @@ func (b *nativeBackend) toJFItem(
 		jf.RecursiveItemCount = epBySeason[it.ID]
 		jf.PrimaryImageAspectRatio = 0.6667
 		if series != nil && series.PosterPath != "" {
-			jf.SeriesPrimaryImageTag = firstNonEmpty(series.ImageTag, "1")
+			jf.SeriesPrimaryImageTag = "v2" + firstNonEmpty(series.ImageTag, "1")
 		}
 		if series != nil && series.BackdropPath != "" {
 			jf.ParentBackdropItemID = series.ID
-			jf.ParentBackdropImageTags = []string{firstNonEmpty(series.ImageTag, "1")}
+			jf.ParentBackdropImageTags = []string{"v2" + firstNonEmpty(series.ImageTag, "1")}
 		}
 	case "Episode":
 		jf.ParentIndexNumber = it.SeasonNum
@@ -973,15 +973,15 @@ func (b *nativeBackend) toJFItem(
 		}
 		if series != nil {
 			if series.PosterPath != "" {
-				jf.SeriesPrimaryImageTag = firstNonEmpty(series.ImageTag, "1")
+				jf.SeriesPrimaryImageTag = "v2" + firstNonEmpty(series.ImageTag, "1")
 			}
 			if series.BackdropPath != "" {
 				jf.ParentBackdropItemID = series.ID
-				jf.ParentBackdropImageTags = []string{firstNonEmpty(series.ImageTag, "1")}
+				jf.ParentBackdropImageTags = []string{"v2" + firstNonEmpty(series.ImageTag, "1")}
 			}
 			if series.LogoPath != "" {
 				jf.ParentLogoItemID = series.ID
-				jf.ParentLogoImageTag = firstNonEmpty(series.ImageTag, "1")
+				jf.ParentLogoImageTag = "v2" + firstNonEmpty(series.ImageTag, "1")
 			}
 		}
 	case "Movie":
@@ -1197,6 +1197,11 @@ func sortItems(items []jellyfin.Item, sortByRaw, sortOrder string) {
 		a, b := items[i], items[j]
 		var cmp int
 		switch primary {
+		case "indexnumber":
+			cmp = cmpInt(intPtrVal(a.ParentIndexNumber), intPtrVal(b.ParentIndexNumber))
+			if cmp == 0 {
+				cmp = cmpInt(intPtrVal(a.IndexNumber), intPtrVal(b.IndexNumber))
+			}
 		case "datecreated":
 			cmp = strings.Compare(a.DateCreated, b.DateCreated)
 		case "productionyear", "premieredate":

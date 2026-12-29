@@ -49,22 +49,70 @@ func normUUID(id string) string {
 	return id
 }
 
+var canonicalGatewayQueryKeys = map[string]string{
+	"parentid":            "ParentId",
+	"seriesid":            "SeriesId",
+	"seasonid":            "SeasonId",
+	"userid":              "UserId",
+	"ids":                 "Ids",
+	"personids":           "PersonIds",
+	"excludeitemids":      "ExcludeItemIds",
+	"includeitemtypes":    "IncludeItemTypes",
+	"excludeitemtypes":    "ExcludeItemTypes",
+	"mediatypes":          "MediaTypes",
+	"genres":              "Genres",
+	"years":               "Years",
+	"filters":             "Filters",
+	"searchterm":          "SearchTerm",
+	"namestartswith":      "NameStartsWith",
+	"namelessthan":        "NameLessThan",
+	"sortby":              "SortBy",
+	"sortorder":           "SortOrder",
+	"startindex":          "StartIndex",
+	"limit":               "Limit",
+	"recursive":           "Recursive",
+	"enablerewatching":    "EnableRewatching",
+	"playsessionid":       "PlaySessionId",
+	"mediasourceid":       "MediaSourceId",
+	"audiostreamindex":    "AudioStreamIndex",
+	"subtitlestreamindex": "SubtitleStreamIndex",
+	"maxstreamingbitrate": "MaxStreamingBitrate",
+	"name":                "Name",
+	"entryids":            "entryIds",
+	"code":                "code",
+	"secret":              "secret",
+	"size":                "Size",
+	"client":              "client",
+}
+
 func normQueryUUIDs(q url.Values) url.Values {
 	out := make(url.Values, len(q))
 	for k, vs := range q {
 		lk := strings.ToLower(k)
-		if lk == "parentid" || lk == "seriesid" || lk == "seasonid" || lk == "userid" || lk == "ids" || lk == "personids" || lk == "excludeitemids" {
-			nv := make([]string, len(vs))
-			for i, v := range vs {
-				parts := strings.Split(v, ",")
-				for j, p := range parts {
-					parts[j] = normUUID(p)
+		ck := k
+		if mapped, ok := canonicalGatewayQueryKeys[lk]; ok {
+			ck = mapped
+		}
+		isUUID := lk == "parentid" || lk == "seriesid" || lk == "seasonid" || lk == "userid" || lk == "ids" || lk == "personids" || lk == "excludeitemids" || lk == "mediasourceid"
+		// Join repeated parameters (e.g. includeItemTypes=Movie&includeItemTypes=Episode)
+		// into comma-separated form so csvSet/splitCSV handles both styles seamlessly.
+		var parts []string
+		for _, v := range vs {
+			for _, p := range strings.Split(v, ",") {
+				p = strings.TrimSpace(p)
+				if p == "" {
+					continue
 				}
-				nv[i] = strings.Join(parts, ",")
+				if isUUID {
+					p = normUUID(p)
+				}
+				parts = append(parts, p)
 			}
-			out[k] = nv
+		}
+		if len(parts) > 0 {
+			out.Set(ck, strings.Join(parts, ","))
 		} else {
-			out[k] = vs
+			out[ck] = vs
 		}
 	}
 	return out
@@ -417,6 +465,10 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		_, _ = w.Write(make([]byte, sz))
 		return
 	}
+	if r.Method == http.MethodGet && (strings.EqualFold(path, "/UserImage") || strings.EqualFold(path, "/socket") || strings.EqualFold(path, "/wholphin/public")) {
+		http.NotFound(w, r)
+		return
+	}
 	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Movies/Recommendations") || strings.EqualFold(path, "/Localization/Options") || strings.EqualFold(path, "/Plugins") || strings.EqualFold(path, "/ClientLog/Document")) {
 		writeJSON(w, http.StatusOK, []any{})
 		return
@@ -705,6 +757,22 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 			}
 			if body == nil {
 				body = map[string]any{}
+			}
+			// Merge query parameters (jellyfin-sdk-kotlin often passes audio/sub/bitrate in query).
+			if _, ok := body["MaxStreamingBitrate"]; !ok {
+				if n, err := strconv.ParseInt(q.Get("MaxStreamingBitrate"), 10, 64); err == nil && n > 0 {
+					body["MaxStreamingBitrate"] = n
+				}
+			}
+			if _, ok := body["AudioStreamIndex"]; !ok {
+				if n, err := strconv.Atoi(q.Get("AudioStreamIndex")); err == nil {
+					body["AudioStreamIndex"] = n
+				}
+			}
+			if _, ok := body["SubtitleStreamIndex"]; !ok {
+				if n, err := strconv.Atoi(q.Get("SubtitleStreamIndex")); err == nil {
+					body["SubtitleStreamIndex"] = n
+				}
 			}
 			pi, err := nb.PlaybackInfo(ctx, id, body)
 			if err != nil {
