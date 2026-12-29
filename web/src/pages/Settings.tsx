@@ -186,7 +186,7 @@ function JellyfinAccount() {
           </div>
           {mode === 'native' && (
             <div className="stack">
-              <p className="muted small">TV &amp; mobile Jellyfin apps (Wholphin, Infuse, Swiftfin, Pocket Homelab) can connect to <code>{base}/jellyfin</code> using your Pocket Watch login or an API token.</p>
+              <p className="muted small">TV &amp; mobile Jellyfin apps (Wholphin, Infuse, Swiftfin, Pocket Homelab) can connect to <code>{base}/jellyfin</code> using <b>Quick Connect</b> below, your Pocket Watch login, or an API token.</p>
               <div className="row wrap">
                 {isAdmin && <button type="button" className="btn sm" onClick={() => api.post(`${V1}/connection/scan`).then(() => toast('Scanning media folders…')).catch(e => toast(errMsg(e), 'err'))}><Icon name="refresh" size={14} />Scan folders now</button>}
                 {isAdmin && <button type="button" className="btn sm" onClick={() => api.post(`${V1}/native/analyze`).then(() => toast('Detecting TV intros & generating seek previews…')).catch(e => toast(errMsg(e), 'err'))}><Icon name="sparkles" size={14} />Generate previews &amp; intros</button>}
@@ -234,6 +234,7 @@ function JellyfinAccount() {
           {c.connected && c.public_url && c.via !== 'native' && <div className="row"><a className="btn sm" href={c.public_url} target="_blank" rel="noreferrer"><Icon name="external" size={13} />Open Jellyfin</a></div>}
         </div>
       </Section>
+      {c.native && <NativeQuickConnectSection base={base} />}
       {c.connected && c.via !== 'native' && c.native && (
         <Section title="Move from Jellyfin to Pocket library" icon="server"
           sub="Ready to replace Jellyfin? Copy your watched marks, resume points and favourites into Pocket Watch’s built-in library and switch over in one click. Jellyfin is never modified and you can switch back anytime.">
@@ -255,6 +256,54 @@ function JellyfinAccount() {
       )}
       {migrateOpen && <MigrateJellyfinModal onClose={() => setMigrateOpen(false)} onDone={load} />}
     </div>
+  )
+}
+
+function NativeQuickConnectSection({ base }: { base: string }) {
+  const { toast } = useToast()
+  const [code, setCode] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [approved, setApproved] = useState('')
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!code.trim() || busy) return
+    setBusy(true)
+    setApproved('')
+    try {
+      const r = await api.post<{ ok: boolean; app_name?: string; device_name?: string }>(`${V1}/native/quick-connect/authorize`, { code: code.trim() })
+      const who = [r.app_name, r.device_name && r.device_name !== r.app_name ? r.device_name : ''].filter(Boolean).join(' · ') || 'your TV app'
+      setCode('')
+      setApproved(`Approved sign-in for ${who}.`)
+      toast(`Signed in ${who}`)
+    } catch (e2) {
+      toast(errMsg(e2), 'err')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Section title="Sign in a TV or Jellyfin app (Quick Connect)" icon="tv"
+      sub={<>In Wholphin or another Jellyfin client, point it to <code>{base}/jellyfin</code>, tap <b>Quick Connect</b>, and enter the 6-digit code shown on your TV here.</>}>
+      <form onSubmit={submit} className="stack">
+        <div className="row wrap">
+          <input
+            value={code}
+            onChange={e => setCode(e.target.value)}
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            placeholder="6-digit code (e.g. 123456)"
+            maxLength={12}
+            style={{ maxWidth: 220, letterSpacing: '0.12em', fontWeight: 600 }}
+          />
+          <button className="btn primary sm" disabled={busy || code.replace(/\D/g, '').length < 6}>
+            {busy ? <Spinner /> : null}Approve code
+          </button>
+        </div>
+        {approved && <p className="small ok-text">{approved}</p>}
+      </form>
+    </Section>
   )
 }
 

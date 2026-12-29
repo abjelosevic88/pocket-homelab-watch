@@ -62,8 +62,9 @@ type Server struct {
 
 	bundled bundledState // the Jellyfin that comes with Pocket Watch
 
-	native     *native.Engine // built-in Go + SQLite + FFmpeg media engine (nil when no media dirs configured)
-	nativeSess nativeSessions // active playback sessions on the built-in engine
+	native     *native.Engine     // built-in Go + SQLite + FFmpeg media engine (nil when no media dirs configured)
+	nativeSess nativeSessions     // active playback sessions on the built-in engine
+	nativeQC   nativeQuickConnect // pending Quick Connect codes for /jellyfin TV clients
 }
 
 // New creates a server.

@@ -78,7 +78,51 @@ func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, pat
 		return true
 	}
 	if r.Method == http.MethodGet && strings.EqualFold(path, "/QuickConnect/Enabled") {
-		writeJSON(w, http.StatusOK, false)
+		writeJSON(w, http.StatusOK, s.nativeAvailable())
+		return true
+	}
+	if (r.Method == http.MethodPost || r.Method == http.MethodGet) && strings.EqualFold(path, "/QuickConnect/Initiate") {
+		if !s.nativeAvailable() {
+			return false
+		}
+		entry := s.nativeQC.initiate(r)
+		writeJSON(w, http.StatusOK, entry.toJSON())
+		return true
+	}
+	if r.Method == http.MethodGet && strings.EqualFold(path, "/QuickConnect/Connect") {
+		if !s.nativeAvailable() {
+			return false
+		}
+		entry, ok := s.nativeQC.state(r.URL.Query().Get("secret"))
+		if !ok {
+			gatewayError(w, http.StatusNotFound, "quick connect request not found or expired")
+			return true
+		}
+		writeJSON(w, http.StatusOK, entry.toJSON())
+		return true
+	}
+	if r.Method == http.MethodPost && strings.EqualFold(path, "/Users/AuthenticateWithQuickConnect") {
+		if !s.nativeAvailable() {
+			return false
+		}
+		var in struct {
+			Secret string `json:"Secret"`
+		}
+		if err := decode(r, &in); err != nil {
+			gatewayError(w, http.StatusBadRequest, "invalid json")
+			return true
+		}
+		entry, ok := s.nativeQC.consume(in.Secret)
+		if !ok {
+			gatewayError(w, http.StatusUnauthorized, "quick connect code not approved or expired")
+			return true
+		}
+		u, err := s.store.GetUser(ctx, entry.UserID)
+		if err != nil || u == nil {
+			gatewayError(w, http.StatusUnauthorized, "user not found")
+			return true
+		}
+		s.writeGatewayAuthResult(w, ctx, u, entry.AppName, entry.DeviceName)
 		return true
 	}
 	if r.Method == http.MethodGet && strings.EqualFold(path, "/Branding/Configuration") {
@@ -102,36 +146,45 @@ func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, pat
 			gatewayError(w, http.StatusUnauthorized, "invalid username or password")
 			return true
 		}
-		// Mint a personal Pocket Watch API token for this Jellyfin client.
-		plain, _, err := s.store.CreateAPIToken(ctx, u.ID, "Jellyfin client")
-		if err != nil {
-			gatewayError(w, http.StatusInternalServerError, "could not create client token")
-			return true
-		}
-		jfUID := nativeUserUUID(u.ID)
-		serverID := store.NativeID("pocket-watch-server", s.cfg.DataDir)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"User": map[string]any{
-				"Id":       jfUID,
-				"Name":     firstNonEmpty(u.Name, u.Email),
-				"ServerId": serverID,
-				"Policy": map[string]any{
-					"IsAdministrator": u.Role == "admin",
-					"IsDisabled":      false,
-				},
-			},
-			"SessionInfo": map[string]any{
-				"Id":       store.RandomToken(12),
-				"UserId":   jfUID,
-				"UserName": firstNonEmpty(u.Name, u.Email),
-				"Client":   "Jellyfin Client",
-			},
-			"AccessToken": plain,
-			"ServerId":    serverID,
-		})
+		app, dev, _, _ := parseMediaBrowserHeader(r)
+		s.writeGatewayAuthResult(w, ctx, u, app, dev)
 		return true
 	}
 	return false
+}
+
+func (s *Server) writeGatewayAuthResult(w http.ResponseWriter, ctx context.Context, u *store.User, appName, deviceName string) {
+	label := firstNonEmpty(appName, "Jellyfin client")
+	if deviceName != "" && !strings.EqualFold(deviceName, label) {
+		label += " (" + deviceName + ")"
+	}
+	plain, _, err := s.store.CreateAPIToken(ctx, u.ID, label)
+	if err != nil {
+		gatewayError(w, http.StatusInternalServerError, "could not create client token")
+		return
+	}
+	jfUID := nativeUserUUID(u.ID)
+	serverID := store.NativeID("pocket-watch-server", s.cfg.DataDir)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"User": map[string]any{
+			"Id":       jfUID,
+			"Name":     firstNonEmpty(u.Name, u.Email),
+			"ServerId": serverID,
+			"Policy": map[string]any{
+				"IsAdministrator": u.Role == "admin",
+				"IsDisabled":      false,
+			},
+		},
+		"SessionInfo": map[string]any{
+			"Id":         store.RandomToken(12),
+			"UserId":     jfUID,
+			"UserName":   firstNonEmpty(u.Name, u.Email),
+			"Client":     firstNonEmpty(appName, "Jellyfin Client"),
+			"DeviceName": firstNonEmpty(deviceName, appName, "Jellyfin Client"),
+		},
+		"AccessToken": plain,
+		"ServerId":    serverID,
+	})
 }
 
 func (s *Server) authenticateJellyfinLogin(ctx context.Context, ident, pw string) (*store.User, error) {
@@ -196,7 +249,23 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 	if r.Method == http.MethodGet && strings.EqualFold(path, "/QuickConnect/Enabled") {
-		writeJSON(w, http.StatusOK, false)
+		writeJSON(w, http.StatusOK, true)
+		return
+	}
+	if r.Method == http.MethodPost && strings.EqualFold(path, "/QuickConnect/Authorize") {
+		code := strings.TrimSpace(q.Get("code"))
+		if code == "" {
+			var body struct {
+				Code string `json:"Code"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			code = body.Code
+		}
+		if _, ok := s.nativeQC.authorize(code, u.ID); !ok {
+			gatewayError(w, http.StatusNotFound, "quick connect code not found or expired")
+			return
+		}
+		writeJSON(w, http.StatusOK, true)
 		return
 	}
 	if strings.HasPrefix(strings.ToLower(path), "/displaypreferences/") {

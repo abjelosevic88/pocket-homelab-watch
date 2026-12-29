@@ -76,6 +76,7 @@ func (s *Server) Router() http.Handler {
 				r.Get("/migrate/jellyfin/preview", s.handleMigrateJellyfinPreview)
 				r.Post("/migrate/jellyfin", s.handleMigrateJellyfin)
 				r.Post("/native/analyze", s.handleNativeAnalyze)
+				r.Post("/native/quick-connect/authorize", s.handleNativeQuickConnectAuthorize)
 				r.Get("/collections", s.handleListCollections)
 				r.Post("/collections", s.handleCreateCollection)
 				r.Get("/collections/{id}", s.handleGetCollection)

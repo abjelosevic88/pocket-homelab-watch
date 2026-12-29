@@ -261,6 +261,70 @@ func TestNativeLibraryIsolationPlaybackAndGateway(t *testing.T) {
 		t.Fatalf("gateway items: %d %s", gwRec.Code, gwRec.Body.String())
 	}
 
+	// 6b. Quick Connect flow for Wholphin / Android TV (including passwordless Pocket Core SSO users!).
+	qcEnabledRec := httptest.NewRecorder()
+	h.ServeHTTP(qcEnabledRec, httptest.NewRequest("GET", "/jellyfin/QuickConnect/Enabled", nil))
+	if qcEnabledRec.Code != 200 || strings.TrimSpace(qcEnabledRec.Body.String()) != "true" {
+		t.Fatalf("QuickConnect/Enabled: %d %s", qcEnabledRec.Code, qcEnabledRec.Body.String())
+	}
+	qcInitReq := httptest.NewRequest("POST", "/jellyfin/QuickConnect/Initiate", nil)
+	qcInitReq.Header.Set("Authorization", `MediaBrowser Client="Wholphin", Device="Shield TV", DeviceId="shield-1", Version="0.4"`)
+	qcInitRec := httptest.NewRecorder()
+	h.ServeHTTP(qcInitRec, qcInitReq)
+	if qcInitRec.Code != 200 {
+		t.Fatalf("QuickConnect/Initiate: %d %s", qcInitRec.Code, qcInitRec.Body.String())
+	}
+	var qcInit struct {
+		Secret        string `json:"Secret"`
+		Code          string `json:"Code"`
+		Authenticated bool   `json:"Authenticated"`
+		AppName       string `json:"AppName"`
+	}
+	_ = json.Unmarshal(qcInitRec.Body.Bytes(), &qcInit)
+	if qcInit.Secret == "" || len(qcInit.Code) != 6 || qcInit.Authenticated || qcInit.AppName != "Wholphin" {
+		t.Fatalf("unexpected QuickConnect/Initiate response: %+v", qcInit)
+	}
+	// Approve from Pocket Watch web UI (with a space in the code, as a phone user might type).
+	spacedCode := qcInit.Code[:3] + " " + qcInit.Code[3:]
+	qcAuthRec := req(h, alice, "POST", "/api/v1/native/quick-connect/authorize", map[string]string{"code": spacedCode})
+	if qcAuthRec.Code != 200 || !strings.Contains(qcAuthRec.Body.String(), "Wholphin") {
+		t.Fatalf("authorize quick connect: %d %s", qcAuthRec.Code, qcAuthRec.Body.String())
+	}
+	// TV polls Connect -> now Authenticated: true.
+	qcPollRec := httptest.NewRecorder()
+	h.ServeHTTP(qcPollRec, httptest.NewRequest("GET", "/jellyfin/QuickConnect/Connect?secret="+qcInit.Secret, nil))
+	if qcPollRec.Code != 200 || !strings.Contains(qcPollRec.Body.String(), `"Authenticated":true`) {
+		t.Fatalf("QuickConnect/Connect after approve: %d %s", qcPollRec.Code, qcPollRec.Body.String())
+	}
+	// TV exchanges Secret for a Jellyfin AccessToken.
+	qcExBody, _ := json.Marshal(map[string]string{"Secret": qcInit.Secret})
+	qcExRec := httptest.NewRecorder()
+	h.ServeHTTP(qcExRec, httptest.NewRequest("POST", "/jellyfin/Users/AuthenticateWithQuickConnect", bytes.NewReader(qcExBody)))
+	if qcExRec.Code != 200 {
+		t.Fatalf("AuthenticateWithQuickConnect: %d %s", qcExRec.Code, qcExRec.Body.String())
+	}
+	var qcToken struct {
+		AccessToken string `json:"AccessToken"`
+	}
+	_ = json.Unmarshal(qcExRec.Body.Bytes(), &qcToken)
+	if !strings.HasPrefix(qcToken.AccessToken, "pwt_") {
+		t.Fatalf("expected pwt_ token from Quick Connect, got %q", qcToken.AccessToken)
+	}
+	// Single-use: repeating AuthenticateWithQuickConnect must fail.
+	qcReplayRec := httptest.NewRecorder()
+	h.ServeHTTP(qcReplayRec, httptest.NewRequest("POST", "/jellyfin/Users/AuthenticateWithQuickConnect", bytes.NewReader(qcExBody)))
+	if qcReplayRec.Code != 401 {
+		t.Fatalf("replayed quick connect should return 401, got %d", qcReplayRec.Code)
+	}
+	// Newly minted token works on /jellyfin/UserViews.
+	qcViewsReq := httptest.NewRequest("GET", "/jellyfin/UserViews", nil)
+	qcViewsReq.Header.Set("X-Emby-Token", qcToken.AccessToken)
+	qcViewsRec := httptest.NewRecorder()
+	h.ServeHTTP(qcViewsRec, qcViewsReq)
+	if qcViewsRec.Code != 200 || !strings.Contains(qcViewsRec.Body.String(), `"Movies"`) {
+		t.Fatalf("UserViews with Quick Connect token: %d %s", qcViewsRec.Code, qcViewsRec.Body.String())
+	}
+
 	// 7. Sources admin-only enforcement: Bob gets 403, Alice can add & remove extra folder.
 	extraDir := filepath.Join(t.TempDir(), "anime")
 	_ = os.MkdirAll(extraDir, 0o755)
