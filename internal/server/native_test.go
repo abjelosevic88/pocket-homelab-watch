@@ -1,0 +1,397 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/abjelosevic88/pocket-homelab-watch/internal/config"
+	"github.com/abjelosevic88/pocket-homelab-watch/internal/jellyfin"
+	"github.com/abjelosevic88/pocket-homelab-watch/internal/native"
+	"github.com/abjelosevic88/pocket-homelab-watch/internal/store"
+)
+
+func TestNativeParsersAndSRT(t *testing.T) {
+	title, yr := native.ParseTitleYear("Back to the Future (1985)")
+	if title != "Back to the Future" || yr != 1985 {
+		t.Fatalf("got %q %d", title, yr)
+	}
+	s, e, end, epTitle, ok := native.ParseEpisodeFilename("Dark.Matter.2024.S01E03.The.Box.1080p.WEB-DL.H.264.mkv")
+	if !ok || s != 1 || e != 3 || end != 0 || epTitle != "The Box" {
+		t.Fatalf("got S%dE%d-%d %q ok=%v", s, e, end, epTitle, ok)
+	}
+	s2, e2, end2, _, ok2 := native.ParseEpisodeFilename("Show.S02E05-E06.Finale.mkv")
+	if !ok2 || s2 != 2 || e2 != 5 || end2 != 6 {
+		t.Fatalf("multi-ep got S%dE%d-%d ok=%v", s2, e2, end2, ok2)
+	}
+	vtt := native.SRTToWebVTT("\xef\xbb\xbf1\r\n00:00:01,500 --> 00:00:04,250\r\nHello world\r\n")
+	if !strings.HasPrefix(vtt, "WEBVTT\n\n") || !strings.Contains(vtt, "00:00:01.500 --> 00:00:04.250") || !strings.Contains(vtt, "Hello world") {
+		t.Fatalf("bad vtt: %q", vtt)
+	}
+}
+
+func newNativeTestServer(t *testing.T) (*Server, http.Handler, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	moviesDir := filepath.Join(dir, "movies")
+	showsDir := filepath.Join(dir, "shows")
+	movieFolder := filepath.Join(moviesDir, "Arrival (2016)")
+	showFolder := filepath.Join(showsDir, "Dark Matter (2024)")
+	if err := os.MkdirAll(movieFolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(showFolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Dummy MP4 movie + NFO + poster + external SRT subtitle
+	if err := os.WriteFile(filepath.Join(movieFolder, "Arrival.2016.mp4"), []byte("fake-mp4-data-for-range-test"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(movieFolder, "Arrival.2016.en.srt"), []byte("1\n00:00:01,000 --> 00:00:03,000\nWelcome\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(movieFolder, "folder.jpg"), []byte{0xff, 0xd8, 0xff, 0xd9}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	movieNFO := `<?xml version="1.0" encoding="utf-8"?>
+<movie>
+  <title>Arrival</title>
+  <year>2016</year>
+  <plot>A linguist works with the military to communicate with alien lifeforms.</plot>
+  <rating>7.9</rating>
+  <genre>Sci-Fi</genre>
+  <genre>Drama</genre>
+  <studio>Paramount</studio>
+  <tmdbid>329865</tmdbid>
+  <imdbid>tt2543164</imdbid>
+  <director>Denis Villeneuve</director>
+  <actor><name>Amy Adams</name><role>Louise Banks</role></actor>
+</movie>`
+	if err := os.WriteFile(filepath.Join(movieFolder, "movie.nfo"), []byte(movieNFO), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Dummy TV show (flat episodes, just like the user's real media/shows layout)
+	showNFO := `<?xml version="1.0" encoding="utf-8"?>
+<tvshow>
+  <title>Dark Matter</title>
+  <year>2024</year>
+  <plot>A physicist is abducted into an alternate version of his life.</plot>
+  <genre>Sci-Fi</genre>
+  <tmdbid>196322</tmdbid>
+</tvshow>`
+	if err := os.WriteFile(filepath.Join(showFolder, "tvshow.nfo"), []byte(showNFO), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(showFolder, "Dark.Matter.2024.S01E01.Pilot.mkv"), []byte("ep1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(showFolder, "Dark.Matter.2024.S01E02.Trip.mkv"), []byte("ep2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Host:            "127.0.0.1",
+		Port:            8080,
+		DataDir:         filepath.Join(dir, "data"),
+		DBPath:          filepath.Join(dir, "data", "watch.db"),
+		FilesDir:        filepath.Join(dir, "data", "files"),
+		TranscodeDir:    filepath.Join(dir, "data", "transcode"),
+		AuthMode:        "local",
+		SessionTTL:      3600 * 1e9,
+		MoviesDir:       moviesDir,
+		ShowsDir:        showsDir,
+		LibraryDriver:   "native",
+		HWAccel:         "none",
+		NativeScanEvery: 15 * 60 * 1e9,
+	}
+	st, err := store.Open(cfg.DBPath, discardLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	s := New(cfg, st, discardLog(), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := s.Bootstrap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.native.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return s, s.Router(), moviesDir, showsDir
+}
+
+func TestNativeLibraryIsolationPlaybackAndGateway(t *testing.T) {
+	s, h, _, _ := newNativeTestServer(t)
+
+	// Setup Alice (admin) and Bob (member).
+	alice := setupUser(t, h, "alice@example.com", "Alice", "password123")
+	bob := createMember(t, h, alice, "bob@example.com", "Bob", "password123")
+
+	// 1. Alice sees native connected with 1 movie, 1 show, 2 episodes.
+	rec := req(h, alice, "GET", "/api/v1/connection", nil)
+	if rec.Code != 200 {
+		t.Fatalf("connection: %d %s", rec.Code, rec.Body.String())
+	}
+	var conn map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &conn)
+	if conn["via"] != "native" || conn["connected"] != true {
+		t.Fatalf("expected native connected, got %v", conn)
+	}
+
+	// 2. Browse movies & shows.
+	rec = req(h, alice, "GET", "/api/v1/browse?type=movie", nil)
+	var browse struct {
+		Items []Title `json:"items"`
+		Total int     `json:"total"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &browse)
+	if browse.Total != 1 || browse.Items[0].Name != "Arrival" || browse.Items[0].TMDB != "329865" {
+		t.Fatalf("unexpected movies: %+v", browse)
+	}
+	movieID := browse.Items[0].ID
+
+	// 3. Per-user isolation: Alice marks Arrival played and favorite; Bob must see it unplayed and unfavorited!
+	rec = req(h, alice, "POST", "/api/v1/titles/"+movieID+"/played", map[string]bool{"played": true})
+	if rec.Code != 200 {
+		t.Fatalf("mark played: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = req(h, alice, "POST", "/api/v1/titles/"+movieID+"/favorite", map[string]bool{"favorite": true})
+	if rec.Code != 200 {
+		t.Fatalf("mark favorite: %d", rec.Code)
+	}
+
+	recAlice := req(h, alice, "GET", "/api/v1/titles/"+movieID, nil)
+	var tAlice struct{ Title Title }
+	_ = json.Unmarshal(recAlice.Body.Bytes(), &tAlice)
+	if !tAlice.Title.Played || !tAlice.Title.Favorite {
+		t.Fatalf("alice expected played+favorite, got %+v", tAlice.Title)
+	}
+
+	recBob := req(h, bob, "GET", "/api/v1/titles/"+movieID, nil)
+	var tBob struct{ Title Title }
+	_ = json.Unmarshal(recBob.Body.Bytes(), &tBob)
+	if tBob.Title.Played || tBob.Title.Favorite {
+		t.Fatalf("bob isolation broken: %+v", tBob.Title)
+	}
+
+	// 4. Image and external subtitle serving (SRT -> WebVTT).
+	recImg := req(h, alice, "GET", "/api/v1/img/"+movieID+"/Primary", nil)
+	if recImg.Code != 200 {
+		t.Fatalf("image serve: %d", recImg.Code)
+	}
+	recPlay := req(h, alice, "POST", "/api/v1/play/"+movieID, map[string]any{
+		"start": 0,
+		"caps":  map[string]any{"mse": true},
+	})
+	if recPlay.Code != 200 {
+		t.Fatalf("play: %d %s", recPlay.Code, recPlay.Body.String())
+	}
+	var playResp map[string]any
+	_ = json.Unmarshal(recPlay.Body.Bytes(), &playResp)
+	if playResp["method"] != "DirectPlay" {
+		t.Fatalf("expected DirectPlay for mp4, got %v", playResp["method"])
+	}
+	streamURL, _ := playResp["url"].(string)
+	recStream := req(h, alice, "GET", streamURL, nil)
+	if recStream.Code != 200 || recStream.Body.String() != "fake-mp4-data-for-range-test" {
+		t.Fatalf("direct stream: %d %q", recStream.Code, recStream.Body.String())
+	}
+
+	// 5. NextUp logic on TV show: Alice marks S01E01 watched -> NextUp returns S01E02!
+	recShows := req(h, alice, "GET", "/api/v1/browse?type=series", nil)
+	var showsResp struct{ Items []Title }
+	_ = json.Unmarshal(recShows.Body.Bytes(), &showsResp)
+	if len(showsResp.Items) != 1 {
+		t.Fatalf("expected 1 show, got %d", len(showsResp.Items))
+	}
+	showID := showsResp.Items[0].ID
+	recEps := req(h, alice, "GET", "/api/v1/titles/"+showID+"/episodes", nil)
+	var eps []Title
+	_ = json.Unmarshal(recEps.Body.Bytes(), &eps)
+	if len(eps) != 2 {
+		t.Fatalf("expected 2 episodes, got %d", len(eps))
+	}
+	req(h, alice, "POST", "/api/v1/titles/"+eps[0].ID+"/played", map[string]bool{"played": true})
+	recHome := req(h, alice, "GET", "/api/v1/home", nil)
+	var homeResp struct {
+		NextUp []Title `json:"next_up"`
+	}
+	_ = json.Unmarshal(recHome.Body.Bytes(), &homeResp)
+	if len(homeResp.NextUp) != 1 || homeResp.NextUp[0].ID != eps[1].ID {
+		t.Fatalf("expected S01E02 in next_up, got %+v", homeResp.NextUp)
+	}
+
+	// 6. Native Jellyfin gateway (/jellyfin/*) for Wholphin / Pocket Homelab iOS!
+	pubRec := httptest.NewRecorder()
+	h.ServeHTTP(pubRec, httptest.NewRequest("GET", "/jellyfin/System/Info/Public", nil))
+	if pubRec.Code != 200 || !strings.Contains(pubRec.Body.String(), "Pocket Watch") {
+		t.Fatalf("gateway public: %d %s", pubRec.Code, pubRec.Body.String())
+	}
+	authBody, _ := json.Marshal(map[string]string{"Username": "alice@example.com", "Pw": "password123"})
+	authReq := httptest.NewRequest("POST", "/jellyfin/Users/AuthenticateByName", bytes.NewReader(authBody))
+	authRec := httptest.NewRecorder()
+	h.ServeHTTP(authRec, authReq)
+	if authRec.Code != 200 {
+		t.Fatalf("gateway auth: %d %s", authRec.Code, authRec.Body.String())
+	}
+	var authOut struct {
+		AccessToken string `json:"AccessToken"`
+	}
+	_ = json.Unmarshal(authRec.Body.Bytes(), &authOut)
+	if !strings.HasPrefix(authOut.AccessToken, "pwt_") {
+		t.Fatalf("expected pwt_ token, got %q", authOut.AccessToken)
+	}
+	gwReq := httptest.NewRequest("GET", "/jellyfin/Items?IncludeItemTypes=Movie", nil)
+	gwReq.Header.Set("X-Emby-Token", authOut.AccessToken)
+	gwRec := httptest.NewRecorder()
+	h.ServeHTTP(gwRec, gwReq)
+	if gwRec.Code != 200 || !strings.Contains(gwRec.Body.String(), "Arrival") {
+		t.Fatalf("gateway items: %d %s", gwRec.Code, gwRec.Body.String())
+	}
+
+	// 7. Sources admin-only enforcement: Bob gets 403, Alice can add & remove extra folder.
+	extraDir := filepath.Join(t.TempDir(), "anime")
+	_ = os.MkdirAll(extraDir, 0o755)
+	if r := req(h, bob, "POST", "/api/v1/sources", map[string]string{"name": "Anime", "kind": "series", "path": extraDir}); r.Code != 403 {
+		t.Fatalf("member should get 403 on sources, got %d", r.Code)
+	}
+	rAdd := req(h, alice, "POST", "/api/v1/sources", map[string]string{"name": "Anime", "kind": "series", "path": extraDir})
+	if rAdd.Code != 201 {
+		t.Fatalf("admin create source: %d %s", rAdd.Code, rAdd.Body.String())
+	}
+
+	// 8. One-click Jellyfin migration against a mock Jellyfin server!
+	mockJF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"AccessToken": "jf-tok-1",
+				"User":        map[string]any{"Id": "jf-user-1", "Name": "bob"},
+			})
+		case "/Items":
+			_ = json.NewEncoder(w).Encode(jellyfin.Items{
+				TotalRecordCount: 1,
+				Items: []jellyfin.Item{{
+					ID:             "00000000000000000000000000000001",
+					Name:           "Arrival",
+					Type:           "Movie",
+					ProductionYear: 2016,
+					ProviderIDs:    map[string]string{"Tmdb": "329865"},
+					UserData: &jellyfin.UserData{
+						Played:         true,
+						PlayCount:      2,
+						IsFavorite:     true,
+						LastPlayedDate: "2026-12-01T20:00:00Z",
+					},
+				}},
+			})
+		case "/Sessions/Logout":
+			w.WriteHeader(204)
+		default:
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer mockJF.Close()
+
+	// Migrate Bob from mock Jellyfin -> Bob's native state should now have Arrival played + favorite!
+	recMig := req(h, bob, "POST", "/api/v1/migrate/jellyfin", map[string]any{
+		"url":      mockJF.URL,
+		"username": "bob",
+		"password": "secret",
+		"scan":     false,
+	})
+	if recMig.Code != 200 {
+		t.Fatalf("migrate: %d %s", recMig.Code, recMig.Body.String())
+	}
+	var migOut map[string]any
+	_ = json.Unmarshal(recMig.Body.Bytes(), &migOut)
+	if migOut["played_migrated"] != float64(1) || migOut["fav_migrated"] != float64(1) {
+		t.Fatalf("unexpected migrate report: %v", migOut)
+	}
+	// Verify Bob now sees Arrival as played & favorite on native!
+	recBobAfter := req(h, bob, "GET", "/api/v1/titles/"+movieID, nil)
+	var tBobAfter struct{ Title Title }
+	_ = json.Unmarshal(recBobAfter.Body.Bytes(), &tBobAfter)
+	if !tBobAfter.Title.Played || !tBobAfter.Title.Favorite {
+		t.Fatalf("bob should see migrated played+fav, got %+v", tBobAfter.Title)
+	}
+
+	// 9. Switchability: Alice can switch mode off and back to native cleanly!
+	if r := req(h, alice, "PUT", "/api/v1/connection", map[string]string{"mode": "off"}); r.Code != 200 {
+		t.Fatalf("switch off: %d", r.Code)
+	}
+	if r := req(h, alice, "PUT", "/api/v1/connection", map[string]string{"mode": "native"}); r.Code != 200 {
+		t.Fatalf("switch native: %d", r.Code)
+	}
+	_ = s
+}
+
+func discardLog() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func setupUser(t *testing.T, h http.Handler, email, name, pw string) string {
+	t.Helper()
+	b, _ := json.Marshal(map[string]string{"email": email, "name": name, "password": pw})
+	r := httptest.NewRequest("POST", "/api/v1/auth/setup", bytes.NewReader(b))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if rec.Code != 200 && rec.Code != 201 {
+		t.Fatalf("setup user %s: %d %s", email, rec.Code, rec.Body.String())
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "pwt_session" {
+			return c.Value
+		}
+	}
+	t.Fatalf("no session cookie for %s", email)
+	return ""
+}
+
+func createMember(t *testing.T, h http.Handler, adminSess, email, name, pw string) string {
+	t.Helper()
+	if r := req(h, adminSess, "POST", "/api/v1/users", map[string]string{"email": email, "name": name, "password": pw, "role": "member"}); r.Code != 201 {
+		t.Fatalf("create member: %d %s", r.Code, r.Body.String())
+	}
+	b, _ := json.Marshal(map[string]string{"email": email, "password": pw})
+	r := httptest.NewRequest("POST", "/api/v1/auth/login", bytes.NewReader(b))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "pwt_session" {
+			return c.Value
+		}
+	}
+	t.Fatalf("no login cookie for %s", email)
+	return ""
+}
+
+func req(h http.Handler, sess, method, path string, body any) *httptest.ResponseRecorder {
+	var rd *bytes.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	} else {
+		rd = bytes.NewReader(nil)
+	}
+	r := httptest.NewRequest(method, path, rd)
+	if sess != "" {
+		r.AddCookie(&http.Cookie{Name: "pwt_session", Value: sess})
+	}
+	if body != nil {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	return rec
+}

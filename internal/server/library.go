@@ -505,6 +505,12 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if jc.native {
+		if !s.native.ServeImage(w, r, id, typ) {
+			http.NotFound(w, r)
+		}
+		return
+	}
 	q := url.Values{"quality": {"90"}}
 	if t := r.URL.Query().Get("tag"); t != "" {
 		q.Set("tag", t)
@@ -523,7 +529,7 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	res, err := jc.c.Raw(ctx, http.MethodGet, "/Items/"+url.PathEscape(id)+"/Images/"+typ, q.Encode(), hdr)
+	res, err := jc.jf.Raw(ctx, http.MethodGet, "/Items/"+url.PathEscape(id)+"/Images/"+typ, q.Encode(), hdr)
 	if err != nil {
 		http.Error(w, "jellyfin unreachable", http.StatusBadGateway)
 		return

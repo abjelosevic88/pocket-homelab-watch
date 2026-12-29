@@ -15,7 +15,8 @@ var boxKeys = map[string]bool{"title": true, "setup_complete": true,
 	"radarr_url": true, "radarr_key": true, "subtitles_url": true,
 	"subtitles_mode": true, "subtitles_api_url": true, "subtitles_token": true,
 	"seerr_mode": true, "sonarr_mode": true, "radarr_mode": true,
-	"cleanup_manual_days": true, "cleanup_keep": true}
+	"cleanup_manual_days": true, "cleanup_keep": true,
+	"tmdb_api_key": true, "hwaccel": true}
 
 // defaults returns the settings a person starts with.
 func (s *Store) defaults() Settings {
@@ -24,7 +25,7 @@ func (s *Store) defaults() Settings {
 		HistoryAll: true, UpcomingScope: "mine",
 		NotifyFormat: "apprise", NotifyAvailable: true, NotifyWeekly: false, NotifyLeaving: true,
 		CleanupManualDays: 7, CleanupKeep: "anyone",
-		AIProvider: "auto"}
+		AIProvider: "auto", HWAccel: "auto"}
 }
 
 // Every setting is stored as its JSON value under its JSON name, so adding a

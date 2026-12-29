@@ -19,6 +19,7 @@ import (
 	core "github.com/abjelosevic88/pocket-homelab-core/sdk"
 	"github.com/abjelosevic88/pocket-homelab-watch/internal/config"
 	"github.com/abjelosevic88/pocket-homelab-watch/internal/jellyfin"
+	"github.com/abjelosevic88/pocket-homelab-watch/internal/native"
 	"github.com/abjelosevic88/pocket-homelab-watch/internal/store"
 )
 
@@ -60,6 +61,9 @@ type Server struct {
 	jobs   map[string]bool // background jobs running
 
 	bundled bundledState // the Jellyfin that comes with Pocket Watch
+
+	native     *native.Engine // built-in Go + SQLite + FFmpeg media engine (nil when no media dirs configured)
+	nativeSess nativeSessions // active playback sessions on the built-in engine
 }
 
 // New creates a server.
@@ -105,6 +109,30 @@ func (s *Server) Bootstrap(ctx context.Context) error {
 	}
 	if err := s.seedBox(ctx); err != nil {
 		return err
+	}
+	if s.cfg.MoviesDir != "" || s.cfg.ShowsDir != "" {
+		st, _ := s.store.GetSettings(ctx, 0)
+		hwMode := firstNonEmpty(st.HWAccel, s.cfg.HWAccel, "auto")
+		s.native = native.New(s.store, native.Options{
+			MoviesDir:    s.cfg.MoviesDir,
+			ShowsDir:     s.cfg.ShowsDir,
+			DataDir:      s.cfg.DataDir,
+			TranscodeDir: s.cfg.TranscodeDir,
+			FFmpegPath:   s.cfg.FFmpegPath,
+			FFprobePath:  s.cfg.FFprobePath,
+			HWAccel:      hwMode,
+			TMDBKeyFunc: func(c context.Context) string {
+				b, _ := s.store.GetSettings(c, 0)
+				return firstNonEmpty(b.TMDBAPIKey, s.cfg.TMDBAPIKey)
+			},
+			HWAccelFunc: func(c context.Context) string {
+				b, _ := s.store.GetSettings(c, 0)
+				return firstNonEmpty(b.HWAccel, s.cfg.HWAccel, "auto")
+			},
+			Log: s.log,
+		})
+		s.seedExtraSources(ctx)
+		go s.nativeLoop(ctx)
 	}
 	if owner := s.store.OwnerID(ctx); owner > 0 {
 		if err := s.ownerReady(ctx, owner); err != nil {
@@ -155,6 +183,10 @@ func (s *Server) seedBox(ctx context.Context) error {
 	set("subtitles_url", &st.SubtitlesURL, s.cfg.SubtitlesPublicURL)
 	set("subtitles_api_url", &st.SubtitlesAPIURL, s.cfg.SubtitlesURL)
 	set("subtitles_token", &st.SubtitlesToken, s.cfg.SubtitlesToken)
+	set("tmdb_api_key", &st.TMDBAPIKey, s.cfg.TMDBAPIKey)
+	if s.cfg.HWAccel != "" && s.cfg.HWAccel != "auto" {
+		set("hwaccel", &st.HWAccel, s.cfg.HWAccel)
+	}
 	if changed {
 		return s.store.SaveBoxSettings(ctx, st)
 	}
@@ -291,9 +323,54 @@ func (s *Server) janitor(ctx context.Context) {
 		case <-tick.C:
 			s.syncAll(ctx)
 			s.sweepPlays(ctx)
+			if s.native != nil {
+				s.native.SweepTranscodes()
+			}
 		case <-slow.C:
 			s.followRequests(ctx)
 			s.weeklyRecaps(ctx)
+		}
+	}
+}
+
+// scanNativeSoon triggers a background library scan if one is not already running.
+func (s *Server) scanNativeSoon() {
+	if s.native == nil {
+		return
+	}
+	s.job("native-scan", func(ctx context.Context) {
+		if _, err := s.native.Scan(ctx); err != nil {
+			s.log.Warn("native scan failed", "err", err)
+		}
+	})
+}
+
+func (s *Server) nativeLoop(ctx context.Context) {
+	// Initial scan shortly after startup so the library is ready immediately.
+	select {
+	case <-ctx.Done():
+		s.native.Close()
+		return
+	case <-time.After(3 * time.Second):
+	}
+	s.scanNativeSoon()
+	every := s.cfg.NativeScanEvery
+	if every < time.Minute {
+		every = 15 * time.Minute
+	}
+	scanTick := time.NewTicker(every)
+	sweepTick := time.NewTicker(1 * time.Minute)
+	defer scanTick.Stop()
+	defer sweepTick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.native.Close()
+			return
+		case <-scanTick.C:
+			s.scanNativeSoon()
+		case <-sweepTick.C:
+			s.native.SweepTranscodes()
 		}
 	}
 }

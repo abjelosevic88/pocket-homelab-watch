@@ -20,6 +20,12 @@ services:
       TZ: ${TZ:-Europe/Berlin}
       BASE_URL: ${BASE_URL:-http://localhost:8080}
       # SECURE_COOKIES: "true"          # behind HTTPS
+      # Built-in Pocket library (optional Jellyfin replacement — switchable per person in Settings → Library):
+      MOVIES_DIR: ${NATIVE_MOVIES_DIR:-/media/movies}
+      SHOWS_DIR: ${NATIVE_SHOWS_DIR:-/media/shows}
+      LIBRARY_DRIVER: ${LIBRARY_DRIVER:-auto}   # auto | native | jellyfin
+      HWACCEL: ${HWACCEL:-auto}                 # auto | vaapi | qsv | nvenc | videotoolbox | none
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
       # The Jellyfin below, or yours (see the top of this file).
       JELLYFIN_URL: ${JELLYFIN_URL:-http://jellyfin:8096}
       # auto: set up a fresh Jellyfin (the one below); leave one that is set up alone
@@ -48,6 +54,11 @@ services:
       # CORE_REGISTRATION_KEY: ${CORE_REGISTRATION_KEY}
     volumes:
       - ./data:/data
+      - ${MOVIES_DIR:-./media/movies}:/media/movies
+      - ${SHOWS_DIR:-./media/shows}:/media/shows
+    # Hardware transcoding on an Intel/AMD GPU (uncomment for VAAPI / Quick Sync):
+    # devices:
+    #   - /dev/dri:/dev/dri
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

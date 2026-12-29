@@ -1,0 +1,1134 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/abjelosevic88/pocket-homelab-watch/internal/jellyfin"
+	"github.com/abjelosevic88/pocket-homelab-watch/internal/store"
+)
+
+// watchClient is the narrow seam between Pocket Watch and its media library:
+// both *jellyfin.Client (external/bundled Jellyfin) and *nativeBackend (Pocket
+// Watch's built-in Go + SQLite + FFmpeg engine) implement it.
+type watchClient interface {
+	Public(ctx context.Context) (*jellyfin.PublicInfo, error)
+	Me(ctx context.Context) (*jellyfin.User, error)
+	Counts(ctx context.Context) (*jellyfin.Counts, error)
+	Items(ctx context.Context, q url.Values) (*jellyfin.Items, error)
+	Item(ctx context.Context, id string) (*jellyfin.Item, error)
+	DeleteItem(ctx context.Context, id string) error
+	Resume(ctx context.Context, limit int) (*jellyfin.Items, error)
+	NextUp(ctx context.Context, seriesID string, limit int, rewatching bool) (*jellyfin.Items, error)
+	Latest(ctx context.Context, types string, limit int) ([]jellyfin.Item, error)
+	Seasons(ctx context.Context, seriesID string) (*jellyfin.Items, error)
+	Episodes(ctx context.Context, seriesID, seasonID string) (*jellyfin.Items, error)
+	Similar(ctx context.Context, id string, limit int) (*jellyfin.Items, error)
+	Genres(ctx context.Context, types string) (*jellyfin.Items, error)
+	SetPlayed(ctx context.Context, id string, played bool) error
+	SetFavorite(ctx context.Context, id string, fav bool) error
+	SaveUserData(ctx context.Context, id string, data map[string]any) error
+	ScanLibrary(ctx context.Context) error
+	PlaybackInfo(ctx context.Context, id string, body map[string]any) (*jellyfin.PlaybackInfo, error)
+	Report(ctx context.Context, kind string, body map[string]any) error
+	StopEncoding(ctx context.Context, playSessionID string) error
+	Segments(ctx context.Context, id string) ([]jellyfin.Segment, error)
+}
+
+var _ watchClient = (*jellyfin.Client)(nil)
+var _ watchClient = (*nativeBackend)(nil)
+
+// nativeSession tracks live playback sessions reported by web or Jellyfin-compatible apps.
+type nativeSession struct {
+	SessionID  string
+	UserID     int64
+	UserName   string
+	ClientName string
+	DeviceName string
+	ItemID     string
+	Position   int64
+	IsPaused   bool
+	UpdatedAt  time.Time
+}
+
+type nativeSessions struct {
+	mu   sync.Mutex
+	list map[string]*nativeSession
+}
+
+func (ns *nativeSessions) set(sess *nativeSession) {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if ns.list == nil {
+		ns.list = map[string]*nativeSession{}
+	}
+	sess.UpdatedAt = time.Now()
+	ns.list[sess.SessionID] = sess
+}
+
+func (ns *nativeSessions) remove(id string) {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	delete(ns.list, id)
+}
+
+func (ns *nativeSessions) active(uid int64, within time.Duration) []*nativeSession {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	var out []*nativeSession
+	for k, v := range ns.list {
+		if time.Since(v.UpdatedAt) > 10*time.Minute {
+			delete(ns.list, k)
+			continue
+		}
+		if (uid == 0 || v.UserID == uid) && time.Since(v.UpdatedAt) <= within {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// nativeBackend adapts *native.Engine + *store.Store to watchClient for one person.
+type nativeBackend struct {
+	s       *Server
+	u       *store.User
+	account string
+}
+
+func nativeUserUUID(uid int64) string {
+	return store.NativeID("user", strconv.FormatInt(uid, 10))
+}
+
+func (b *nativeBackend) Public(ctx context.Context) (*jellyfin.PublicInfo, error) {
+	if b.s.native == nil {
+		return nil, errors.New("built-in Pocket library is not configured")
+	}
+	st, _ := b.s.store.GetSettings(ctx, 0)
+	name := st.Title
+	if name == "" {
+		name = "Pocket Watch"
+	}
+	return &jellyfin.PublicInfo{
+		ServerName:             name,
+		Version:                Version,
+		ID:                     store.NativeID("pocket-watch-server", b.s.cfg.DataDir),
+		StartupWizardCompleted: true,
+	}, nil
+}
+
+func (b *nativeBackend) Me(ctx context.Context) (*jellyfin.User, error) {
+	u := &jellyfin.User{
+		ID:   nativeUserUUID(b.u.ID),
+		Name: b.account,
+	}
+	u.Policy.IsAdministrator = b.u.Role == "admin"
+	return u, nil
+}
+
+func (b *nativeBackend) Counts(ctx context.Context) (*jellyfin.Counts, error) {
+	m, s, ep := b.s.store.NativeCounts(ctx)
+	return &jellyfin.Counts{MovieCount: m, SeriesCount: s, EpisodeCount: ep}, nil
+}
+
+func (b *nativeBackend) ScanLibrary(ctx context.Context) error {
+	if b.s.native == nil {
+		return errors.New("built-in Pocket library is not configured")
+	}
+	b.s.scanNativeSoon()
+	return nil
+}
+
+func (b *nativeBackend) DeleteItem(ctx context.Context, id string) error {
+	it, err := b.s.store.GetNativeItem(ctx, id)
+	if err != nil {
+		return &jellyfin.Error{Status: 404, Msg: "not found"}
+	}
+	// Remove media files from disk when cleanup asks to delete an item.
+	if it.Path != "" {
+		switch it.Type {
+		case "Movie", "Episode":
+			_ = os.Remove(it.Path)
+		case "Series", "Season":
+			// Only remove individual episode files we indexed, never rm -rf arbitrary parent folders.
+			eps, _ := b.s.store.NativeEpisodes(ctx, firstNonEmpty(it.SeriesID, it.ID), func() string {
+				if it.Type == "Season" {
+					return it.ID
+				}
+				return ""
+			}())
+			for _, ep := range eps {
+				if ep.Path != "" {
+					_ = os.Remove(ep.Path)
+				}
+			}
+		}
+	}
+	return b.s.store.DeleteNativeItem(ctx, id)
+}
+
+func (b *nativeBackend) Item(ctx context.Context, id string) (*jellyfin.Item, error) {
+	it, err := b.s.store.GetNativeItem(ctx, id)
+	if err == nil {
+		ud := b.s.store.GetNativeUserData(ctx, b.u.ID, it.ID)
+		epBySeries, epBySeason := b.s.store.NativeEpisodeCounts(ctx)
+		unpBySeries, unpBySeason := b.s.store.NativeUnplayedCounts(ctx, b.u.ID)
+		seasonCounts := b.s.store.NativeSeriesSeasonCounts(ctx)
+		people, _ := b.s.store.NativeItemPeople(ctx, it.ID)
+		var series *store.NativeItem
+		if it.SeriesID != "" {
+			series, _ = b.s.store.GetNativeItem(ctx, it.SeriesID)
+		}
+		res := b.toJFItem(*it, ud, series, epBySeries, epBySeason, unpBySeries, unpBySeason, seasonCounts, people, true)
+		return &res, nil
+	}
+	// Could be a Person ID!
+	if p, perr := b.s.store.GetNativePerson(ctx, id); perr == nil {
+		res := jellyfin.Item{
+			ID:        p.ID,
+			Name:      p.Name,
+			SortName:  p.Name,
+			Type:      "Person",
+			ImageTags: map[string]string{},
+		}
+		if p.PhotoPath != "" && !strings.HasPrefix(p.PhotoPath, "http") {
+			res.ImageTags["Primary"] = store.NativeID(p.PhotoPath)[:8]
+		}
+		return &res, nil
+	}
+	return nil, &jellyfin.Error{Status: 404, Msg: "not found"}
+}
+
+func (b *nativeBackend) Items(ctx context.Context, q url.Values) (*jellyfin.Items, error) {
+	// Person search shortcut
+	typesCSV := q.Get("IncludeItemTypes")
+	if strings.EqualFold(typesCSV, "Person") {
+		term := strings.TrimSpace(q.Get("SearchTerm"))
+		lim, _ := strconv.Atoi(q.Get("Limit"))
+		if lim <= 0 {
+			lim = 20
+		}
+		people, err := b.s.store.SearchNativePeople(ctx, term, lim)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]jellyfin.Item, 0, len(people))
+		for _, p := range people {
+			it := jellyfin.Item{ID: p.ID, Name: p.Name, SortName: p.Name, Type: "Person", ImageTags: map[string]string{}}
+			if p.PhotoPath != "" && !strings.HasPrefix(p.PhotoPath, "http") {
+				it.ImageTags["Primary"] = store.NativeID(p.PhotoPath)[:8]
+			}
+			out = append(out, it)
+		}
+		return &jellyfin.Items{Items: out, TotalRecordCount: len(out)}, nil
+	}
+
+	var raw []store.NativeItem
+	var err error
+	if idsRaw := strings.TrimSpace(q.Get("Ids")); idsRaw != "" {
+		raw, err = b.s.store.NativeItemsByIDs(ctx, splitCSV(idsRaw))
+	} else if pids := strings.TrimSpace(q.Get("PersonIds")); pids != "" {
+		var ids []string
+		for _, pid := range splitCSV(pids) {
+			found, _ := b.s.store.NativeItemIDsByPerson(ctx, pid)
+			ids = append(ids, found...)
+		}
+		raw, err = b.s.store.NativeItemsByIDs(ctx, ids)
+	} else {
+		raw, err = b.s.store.AllNativeMedia(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	typeSet := csvSet(typesCSV)
+	genreSet := csvSet(q.Get("Genres"))
+	yearSet := csvSet(q.Get("Years"))
+	filterSet := csvSet(q.Get("Filters"))
+	searchTerm := strings.ToLower(strings.TrimSpace(q.Get("SearchTerm")))
+	startsWith := strings.ToLower(q.Get("NameStartsWith"))
+	lessThan := strings.ToLower(q.Get("NameLessThan"))
+	parentID := strings.TrimSpace(q.Get("ParentId"))
+
+	udMap := b.s.store.AllNativeUserData(ctx, b.u.ID)
+	epBySeries, epBySeason := b.s.store.NativeEpisodeCounts(ctx)
+	unpBySeries, unpBySeason := b.s.store.NativeUnplayedCounts(ctx, b.u.ID)
+	seasonCounts := b.s.store.NativeSeriesSeasonCounts(ctx)
+
+	seriesMap := map[string]*store.NativeItem{}
+	for i := range raw {
+		if raw[i].Type == "Series" {
+			cp := raw[i]
+			seriesMap[cp.ID] = &cp
+		}
+	}
+
+	// Support virtual parent folder IDs (movies-root / shows-root) for Jellyfin TV clients.
+	var filtered []jellyfin.Item
+	for _, it := range raw {
+		if len(typeSet) > 0 && !typeSet[strings.ToLower(it.Type)] {
+			continue
+		}
+		if parentID != "" {
+			switch parentID {
+			case nativeMoviesViewID:
+				if it.Type != "Movie" {
+					continue
+				}
+			case nativeShowsViewID:
+				if it.Type != "Series" && it.Type != "Season" && it.Type != "Episode" {
+					continue
+				}
+			default:
+				if it.SeriesID != parentID && it.SeasonID != parentID {
+					continue
+				}
+			}
+		}
+		if len(genreSet) > 0 {
+			matched := false
+			for _, g := range it.Genres {
+				if genreSet[strings.ToLower(g)] {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		if len(yearSet) > 0 && !yearSet[strconv.Itoa(it.Year)] {
+			continue
+		}
+		if searchTerm != "" {
+			hay := strings.ToLower(it.Name + " " + it.OriginalTitle + " " + it.SeriesName)
+			if !strings.Contains(hay, searchTerm) {
+				continue
+			}
+		}
+		if startsWith != "" && !strings.HasPrefix(strings.ToLower(it.SortName), startsWith) {
+			continue
+		}
+		if lessThan != "" && strings.ToLower(it.SortName) >= lessThan {
+			continue
+		}
+
+		ud := udMap[it.ID]
+		jf := b.toJFItem(it, ud, seriesMap[it.SeriesID], epBySeries, epBySeason, unpBySeries, unpBySeason, seasonCounts, nil, false)
+		// Apply user filters (IsPlayed, IsUnplayed, IsFavorite, IsResumable).
+		if len(filterSet) > 0 {
+			played := jf.UserData != nil && jf.UserData.Played
+			fav := jf.UserData != nil && jf.UserData.IsFavorite
+			resumable := jf.UserData != nil && jf.UserData.PlaybackPositionTicks > 0 && !played
+			if filterSet["isplayed"] && !played {
+				continue
+			}
+			if filterSet["isunplayed"] && played {
+				continue
+			}
+			if filterSet["isfavorite"] && !fav {
+				continue
+			}
+			if filterSet["isresumable"] && !resumable {
+				continue
+			}
+		}
+		filtered = append(filtered, jf)
+	}
+
+	sortItems(filtered, q.Get("SortBy"), q.Get("SortOrder"))
+	total := len(filtered)
+	start, _ := strconv.Atoi(q.Get("StartIndex"))
+	if start < 0 {
+		start = 0
+	}
+	if start > total {
+		start = total
+	}
+	filtered = filtered[start:]
+	if lim, err := strconv.Atoi(q.Get("Limit")); err == nil && lim > 0 && lim < len(filtered) {
+		filtered = filtered[:lim]
+	}
+	if filtered == nil {
+		filtered = []jellyfin.Item{}
+	}
+	return &jellyfin.Items{Items: filtered, TotalRecordCount: total, StartIndex: start}, nil
+}
+
+func (b *nativeBackend) Resume(ctx context.Context, limit int) (*jellyfin.Items, error) {
+	items, err := b.s.store.NativeResumable(ctx, b.u.ID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return b.wrapItems(ctx, items), nil
+}
+
+func (b *nativeBackend) NextUp(ctx context.Context, seriesID string, limit int, rewatching bool) (*jellyfin.Items, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	all, err := b.s.store.AllNativeMedia(ctx)
+	if err != nil {
+		return nil, err
+	}
+	udMap := b.s.store.AllNativeUserData(ctx, b.u.ID)
+
+	seriesMap := map[string]*store.NativeItem{}
+	epsBySeries := map[string][]store.NativeItem{}
+	for i := range all {
+		switch all[i].Type {
+		case "Series":
+			cp := all[i]
+			seriesMap[cp.ID] = &cp
+		case "Episode":
+			if seriesID != "" && all[i].SeriesID != seriesID {
+				continue
+			}
+			epsBySeries[all[i].SeriesID] = append(epsBySeries[all[i].SeriesID], all[i])
+		}
+	}
+
+	type cand struct {
+		ep       store.NativeItem
+		lastDate string
+	}
+	var cands []cand
+	for sid, eps := range epsBySeries {
+		sort.Slice(eps, func(i, j int) bool {
+			si, sj := intPtrVal(eps[i].SeasonNum), intPtrVal(eps[j].SeasonNum)
+			if si != sj {
+				return si < sj
+			}
+			return intPtrVal(eps[i].EpisodeNum) < intPtrVal(eps[j].EpisodeNum)
+		})
+		// Filter out Specials (Season 0) for normal Next Up flow.
+		regular := make([]store.NativeItem, 0, len(eps))
+		for _, ep := range eps {
+			if intPtrVal(ep.SeasonNum) > 0 {
+				regular = append(regular, ep)
+			}
+		}
+		if len(regular) == 0 {
+			regular = eps
+		}
+		lastWatchedIdx := -1
+		lastDate := ""
+		for i, ep := range regular {
+			ud := udMap[ep.ID]
+			if ud.Played {
+				lastWatchedIdx = i
+				if ud.LastPlayedDate > lastDate {
+					lastDate = ud.LastPlayedDate
+				}
+			}
+		}
+		if lastWatchedIdx < 0 {
+			// If asking for a specific show, offer S01E01.
+			if seriesID != "" && len(regular) > 0 {
+				cands = append(cands, cand{ep: regular[0]})
+			}
+			continue
+		}
+		// Find first unwatched episode after the last watched episode.
+		found := false
+		for i := lastWatchedIdx + 1; i < len(regular); i++ {
+			ud := udMap[regular[i].ID]
+			if !ud.Played && ud.PositionTicks == 0 {
+				cands = append(cands, cand{ep: regular[i], lastDate: lastDate})
+				found = true
+				break
+			}
+		}
+		if !found && rewatching && seriesID != "" && len(regular) > 0 {
+			cands = append(cands, cand{ep: regular[0], lastDate: lastDate})
+		}
+		_ = sid
+	}
+
+	sort.Slice(cands, func(i, j int) bool {
+		return cands[i].lastDate > cands[j].lastDate
+	})
+	if len(cands) > limit {
+		cands = cands[:limit]
+	}
+	raw := make([]store.NativeItem, 0, len(cands))
+	for _, c := range cands {
+		raw = append(raw, c.ep)
+	}
+	return b.wrapItems(ctx, raw), nil
+}
+
+func (b *nativeBackend) Latest(ctx context.Context, types string, limit int) ([]jellyfin.Item, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if strings.EqualFold(types, "Episode") {
+		// Group latest episodes by show (just like Jellyfin GroupItems=true).
+		eps, err := b.s.store.NativeLatest(ctx, "Episode", limit*6)
+		if err != nil {
+			return nil, err
+		}
+		var seriesIDs []string
+		seen := map[string]bool{}
+		for _, ep := range eps {
+			if ep.SeriesID != "" && !seen[ep.SeriesID] {
+				seen[ep.SeriesID] = true
+				seriesIDs = append(seriesIDs, ep.SeriesID)
+				if len(seriesIDs) >= limit {
+					break
+				}
+			}
+		}
+		shows, err := b.s.store.NativeItemsByIDs(ctx, seriesIDs)
+		if err != nil {
+			return nil, err
+		}
+		byID := map[string]store.NativeItem{}
+		for _, sh := range shows {
+			byID[sh.ID] = sh
+		}
+		ordered := make([]store.NativeItem, 0, len(seriesIDs))
+		for _, id := range seriesIDs {
+			if sh, ok := byID[id]; ok {
+				ordered = append(ordered, sh)
+			}
+		}
+		return b.wrapItems(ctx, ordered).Items, nil
+	}
+	typ := "Movie"
+	if strings.EqualFold(types, "Series") {
+		typ = "Series"
+	}
+	items, err := b.s.store.NativeLatest(ctx, typ, limit)
+	if err != nil {
+		return nil, err
+	}
+	return b.wrapItems(ctx, items).Items, nil
+}
+
+func (b *nativeBackend) Seasons(ctx context.Context, seriesID string) (*jellyfin.Items, error) {
+	seasons, err := b.s.store.NativeSeasons(ctx, seriesID)
+	if err != nil {
+		return nil, err
+	}
+	return b.wrapItems(ctx, seasons), nil
+}
+
+func (b *nativeBackend) Episodes(ctx context.Context, seriesID, seasonID string) (*jellyfin.Items, error) {
+	eps, err := b.s.store.NativeEpisodes(ctx, seriesID, seasonID)
+	if err != nil {
+		return nil, err
+	}
+	return b.wrapItems(ctx, eps), nil
+}
+
+func (b *nativeBackend) Similar(ctx context.Context, id string, limit int) (*jellyfin.Items, error) {
+	if limit <= 0 {
+		limit = 16
+	}
+	target, err := b.s.store.GetNativeItem(ctx, id)
+	if err != nil {
+		return &jellyfin.Items{Items: []jellyfin.Item{}}, nil
+	}
+	pool, err := b.s.store.NativeItemsByType(ctx, target.Type)
+	if err != nil {
+		return nil, err
+	}
+	tGenres := map[string]bool{}
+	for _, g := range target.Genres {
+		tGenres[strings.ToLower(g)] = true
+	}
+	type scored struct {
+		it    store.NativeItem
+		score int
+	}
+	var cands []scored
+	for _, x := range pool {
+		if x.ID == target.ID {
+			continue
+		}
+		sc := 0
+		for _, g := range x.Genres {
+			if tGenres[strings.ToLower(g)] {
+				sc += 3
+			}
+		}
+		if target.Studio != "" && strings.EqualFold(target.Studio, x.Studio) {
+			sc += 2
+		}
+		if target.Year > 0 && x.Year > 0 {
+			diff := target.Year - x.Year
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= 5 {
+				sc++
+			}
+		}
+		if sc > 0 {
+			cands = append(cands, scored{it: x, score: sc})
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].score != cands[j].score {
+			return cands[i].score > cands[j].score
+		}
+		return cands[i].it.CommunityRating > cands[j].it.CommunityRating
+	})
+	if len(cands) > limit {
+		cands = cands[:limit]
+	}
+	raw := make([]store.NativeItem, 0, len(cands))
+	for _, c := range cands {
+		raw = append(raw, c.it)
+	}
+	return b.wrapItems(ctx, raw), nil
+}
+
+func (b *nativeBackend) Genres(ctx context.Context, types string) (*jellyfin.Items, error) {
+	typ := ""
+	if strings.EqualFold(types, "Movie") {
+		typ = "Movie"
+	} else if strings.EqualFold(types, "Series") {
+		typ = "Series"
+	}
+	names, err := b.s.store.NativeGenres(ctx, typ)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]jellyfin.Item, 0, len(names))
+	for _, g := range names {
+		out = append(out, jellyfin.Item{ID: store.NativeID("genre", g), Name: g, SortName: g, Type: "Genre"})
+	}
+	return &jellyfin.Items{Items: out, TotalRecordCount: len(out)}, nil
+}
+
+func (b *nativeBackend) SetPlayed(ctx context.Context, id string, played bool) error {
+	if err := b.s.store.SetNativePlayed(ctx, b.u.ID, id, played); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return &jellyfin.Error{Status: 404, Msg: "not found"}
+		}
+		return err
+	}
+	return nil
+}
+
+func (b *nativeBackend) SetFavorite(ctx context.Context, id string, fav bool) error {
+	if err := b.s.store.SetNativeFavorite(ctx, b.u.ID, id, fav); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return &jellyfin.Error{Status: 404, Msg: "not found"}
+		}
+		return err
+	}
+	return nil
+}
+
+func (b *nativeBackend) SaveUserData(ctx context.Context, id string, data map[string]any) error {
+	if _, err := b.s.store.GetNativeItem(ctx, id); err != nil {
+		return &jellyfin.Error{Status: 404, Msg: "not found"}
+	}
+	cur := b.s.store.GetNativeUserData(ctx, b.u.ID, id)
+	if v, ok := data["PlaybackPositionTicks"]; ok {
+		cur.PositionTicks = anyInt64(v)
+	}
+	if v, ok := data["Played"].(bool); ok {
+		cur.Played = v
+		if v && cur.PlayCount == 0 {
+			cur.PlayCount = 1
+		}
+	}
+	if v, ok := data["PlayCount"]; ok {
+		cur.PlayCount = int(anyInt64(v))
+	}
+	if v, ok := data["IsFavorite"].(bool); ok {
+		cur.IsFavorite = v
+	}
+	if v, ok := data["LastPlayedDate"].(string); ok && v != "" {
+		cur.LastPlayedDate = v
+	} else {
+		cur.LastPlayedDate = store.Now()
+	}
+	return b.s.store.SaveNativeUserData(ctx, cur)
+}
+
+func (b *nativeBackend) PlaybackInfo(ctx context.Context, id string, body map[string]any) (*jellyfin.PlaybackInfo, error) {
+	if b.s.native == nil {
+		return nil, errors.New("built-in Pocket library is not configured")
+	}
+	it, err := b.s.store.GetNativeItem(ctx, id)
+	if err != nil {
+		return nil, &jellyfin.Error{Status: 404, Msg: "not found"}
+	}
+	return b.s.native.DecidePlayback(it, body)
+}
+
+func (b *nativeBackend) Report(ctx context.Context, kind string, body map[string]any) error {
+	itemID, _ := body["ItemId"].(string)
+	sessID, _ := body["PlaySessionId"].(string)
+	if itemID == "" {
+		return nil
+	}
+	posTicks := anyInt64(body["PositionTicks"])
+	paused, _ := body["IsPaused"].(bool)
+	it, err := b.s.store.GetNativeItem(ctx, itemID)
+	if err != nil {
+		return nil
+	}
+	st, _ := b.s.store.GetSettings(ctx, b.u.ID)
+	pct := st.Completion
+	if pct < 50 || pct > 100 {
+		pct = 90
+	}
+	ud := b.s.store.GetNativeUserData(ctx, b.u.ID, itemID)
+	ud.LastPlayedDate = store.Now()
+	done := it.RunTimeTicks > 0 && posTicks*100 >= it.RunTimeTicks*int64(pct)
+
+	switch strings.ToLower(kind) {
+	case "stopped":
+		if sessID != "" {
+			b.s.nativeSess.remove(sessID)
+			if b.s.native != nil {
+				b.s.native.StopTranscode(sessID)
+			}
+		}
+		if done {
+			ud.Played = true
+			ud.PlayCount++
+			ud.PositionTicks = 0
+		} else if posTicks >= 15*jellyfin.Ticks {
+			ud.PositionTicks = posTicks
+		}
+	default:
+		if sessID != "" {
+			b.s.nativeSess.set(&nativeSession{
+				SessionID:  sessID,
+				UserID:     b.u.ID,
+				UserName:   b.account,
+				ClientName: "Pocket Watch",
+				ItemID:     itemID,
+				Position:   posTicks,
+				IsPaused:   paused,
+			})
+		}
+		if done {
+			ud.Played = true
+			if ud.PlayCount == 0 {
+				ud.PlayCount = 1
+			}
+			ud.PositionTicks = 0
+		} else if posTicks > 0 {
+			ud.PositionTicks = posTicks
+		}
+	}
+	return b.s.store.SaveNativeUserData(ctx, ud)
+}
+
+func (b *nativeBackend) StopEncoding(ctx context.Context, playSessionID string) error {
+	if b.s.native != nil && playSessionID != "" {
+		b.s.native.StopTranscode(playSessionID)
+	}
+	return nil
+}
+
+// Segments detects intro/outro markers from chapter names (e.g. "Intro", "Opening", "Credits", "Outro").
+func (b *nativeBackend) Segments(ctx context.Context, id string) ([]jellyfin.Segment, error) {
+	it, err := b.s.store.GetNativeItem(ctx, id)
+	if err != nil || it.ChaptersJSON == "" || it.ChaptersJSON == "[]" {
+		return nil, nil
+	}
+	var chs []jellyfin.Chapter
+	if json.Unmarshal([]byte(it.ChaptersJSON), &chs) != nil || len(chs) == 0 {
+		return nil, nil
+	}
+	var segs []jellyfin.Segment
+	for i, ch := range chs {
+		low := strings.ToLower(strings.TrimSpace(ch.Name))
+		var typ string
+		switch {
+		case low == "intro" || low == "opening" || low == "opening credits" || low == "theme" || low == "op":
+			typ = "Intro"
+		case low == "recap" || low == "previously on":
+			typ = "Recap"
+		case low == "credits" || low == "end credits" || low == "outro" || low == "ending" || low == "ed":
+			typ = "Outro"
+		}
+		if typ == "" {
+			continue
+		}
+		end := it.RunTimeTicks
+		if i+1 < len(chs) {
+			end = chs[i+1].StartPositionTicks
+		}
+		if end > ch.StartPositionTicks {
+			segs = append(segs, jellyfin.Segment{Type: typ, StartTicks: ch.StartPositionTicks, EndTicks: end})
+		}
+	}
+	return segs, nil
+}
+
+// ---- conversion helpers ----
+
+func (b *nativeBackend) wrapItems(ctx context.Context, items []store.NativeItem) *jellyfin.Items {
+	if len(items) == 0 {
+		return &jellyfin.Items{Items: []jellyfin.Item{}}
+	}
+	ids := make([]string, 0, len(items))
+	seriesIDs := map[string]bool{}
+	for _, it := range items {
+		ids = append(ids, it.ID)
+		if it.SeriesID != "" {
+			seriesIDs[it.SeriesID] = true
+		}
+	}
+	udMap := b.s.store.NativeUserDataMap(ctx, b.u.ID, ids)
+	epBySeries, epBySeason := b.s.store.NativeEpisodeCounts(ctx)
+	unpBySeries, unpBySeason := b.s.store.NativeUnplayedCounts(ctx, b.u.ID)
+	seasonCounts := b.s.store.NativeSeriesSeasonCounts(ctx)
+
+	seriesMap := map[string]*store.NativeItem{}
+	if len(seriesIDs) > 0 {
+		sids := make([]string, 0, len(seriesIDs))
+		for id := range seriesIDs {
+			sids = append(sids, id)
+		}
+		if shows, err := b.s.store.NativeItemsByIDs(ctx, sids); err == nil {
+			for i := range shows {
+				cp := shows[i]
+				seriesMap[cp.ID] = &cp
+			}
+		}
+	}
+
+	out := make([]jellyfin.Item, 0, len(items))
+	for _, it := range items {
+		out = append(out, b.toJFItem(it, udMap[it.ID], seriesMap[it.SeriesID], epBySeries, epBySeason, unpBySeries, unpBySeason, seasonCounts, nil, false))
+	}
+	return &jellyfin.Items{Items: out, TotalRecordCount: len(out)}
+}
+
+func (b *nativeBackend) toJFItem(
+	it store.NativeItem,
+	ud store.NativeUserData,
+	series *store.NativeItem,
+	epBySeries, epBySeason, unpBySeries, unpBySeason, seasonCounts map[string]int,
+	people []store.NativePerson,
+	full bool,
+) jellyfin.Item {
+	tag := firstNonEmpty(it.ImageTag, "1")
+	imgTags := map[string]string{}
+	var backdropTags []string
+	if it.Type == "Episode" {
+		if it.ThumbPath != "" || it.Path != "" {
+			imgTags["Primary"] = tag
+		}
+	} else {
+		if it.PosterPath != "" {
+			imgTags["Primary"] = tag
+		}
+		if it.ThumbPath != "" {
+			imgTags["Thumb"] = tag
+		}
+		if it.LogoPath != "" {
+			imgTags["Logo"] = tag
+		}
+		if it.BackdropPath != "" {
+			backdropTags = []string{tag}
+		}
+	}
+
+	jf := jellyfin.Item{
+		ID:                it.ID,
+		Name:              it.Name,
+		OriginalTitle:     it.OriginalTitle,
+		SortName:          it.SortName,
+		Type:              it.Type,
+		IsFolder:          it.Type == "Series" || it.Type == "Season",
+		ProductionYear:    it.Year,
+		PremiereDate:      it.PremiereDate,
+		EndDate:           it.EndDate,
+		DateCreated:       it.DateCreated,
+		Status:            it.Status,
+		OfficialRating:    it.OfficialRating,
+		CommunityRating:   it.CommunityRating,
+		CriticRating:      it.CriticRating,
+		RunTimeTicks:      it.RunTimeTicks,
+		Overview:          it.Overview,
+		Genres:            it.Genres,
+		SeriesID:          it.SeriesID,
+		SeriesName:        it.SeriesName,
+		SeasonID:          it.SeasonID,
+		ImageTags:         imgTags,
+		BackdropImageTags: backdropTags,
+		ProviderIDs:       map[string]string{},
+	}
+	if it.Tagline != "" {
+		jf.Taglines = []string{it.Tagline}
+	}
+	if it.Studio != "" {
+		jf.Studios = []jellyfin.NameID{{Name: it.Studio, ID: store.NativeID("studio", it.Studio)}}
+	}
+	if it.TMDBID != "" {
+		jf.ProviderIDs["Tmdb"] = it.TMDBID
+	}
+	if it.IMDBID != "" {
+		jf.ProviderIDs["Imdb"] = it.IMDBID
+	}
+	if it.TVDBID != "" {
+		jf.ProviderIDs["Tvdb"] = it.TVDBID
+	}
+	switch it.Type {
+	case "Series":
+		jf.ChildCount = seasonCounts[it.ID]
+		jf.RecursiveItemCount = epBySeries[it.ID]
+		jf.PrimaryImageAspectRatio = 0.6667
+	case "Season":
+		jf.IndexNumber = it.SeasonNum
+		jf.ChildCount = epBySeason[it.ID]
+		jf.RecursiveItemCount = epBySeason[it.ID]
+		jf.PrimaryImageAspectRatio = 0.6667
+		if series != nil && series.PosterPath != "" {
+			jf.SeriesPrimaryImageTag = firstNonEmpty(series.ImageTag, "1")
+		}
+		if series != nil && series.BackdropPath != "" {
+			jf.ParentBackdropItemID = series.ID
+			jf.ParentBackdropImageTags = []string{firstNonEmpty(series.ImageTag, "1")}
+		}
+	case "Episode":
+		jf.ParentIndexNumber = it.SeasonNum
+		jf.IndexNumber = it.EpisodeNum
+		jf.IndexNumberEnd = it.EpisodeEnd
+		jf.PrimaryImageAspectRatio = 1.7778
+		if it.SeasonNum != nil {
+			jf.SeasonName = fmt.Sprintf("Season %d", *it.SeasonNum)
+		}
+		if series != nil {
+			if series.PosterPath != "" {
+				jf.SeriesPrimaryImageTag = firstNonEmpty(series.ImageTag, "1")
+			}
+			if series.BackdropPath != "" {
+				jf.ParentBackdropItemID = series.ID
+				jf.ParentBackdropImageTags = []string{firstNonEmpty(series.ImageTag, "1")}
+			}
+			if series.LogoPath != "" {
+				jf.ParentLogoItemID = series.ID
+				jf.ParentLogoImageTag = firstNonEmpty(series.ImageTag, "1")
+			}
+		}
+	case "Movie":
+		jf.PrimaryImageAspectRatio = 0.6667
+	}
+
+	jud := &jellyfin.UserData{
+		PlaybackPositionTicks: ud.PositionTicks,
+		PlayCount:             ud.PlayCount,
+		IsFavorite:            ud.IsFavorite,
+		Played:                ud.Played,
+		LastPlayedDate:        ud.LastPlayedDate,
+	}
+	if it.Type == "Series" {
+		unp := unpBySeries[it.ID]
+		jud.UnplayedItemCount = &unp
+		if epBySeries[it.ID] > 0 && unp == 0 {
+			jud.Played = true
+		}
+	} else if it.Type == "Season" {
+		unp := unpBySeason[it.ID]
+		jud.UnplayedItemCount = &unp
+		if epBySeason[it.ID] > 0 && unp == 0 {
+			jud.Played = true
+		}
+	} else if it.RunTimeTicks > 0 && ud.PositionTicks > 0 {
+		pct := float64(ud.PositionTicks) * 100 / float64(it.RunTimeTicks)
+		if pct > 100 {
+			pct = 100
+		}
+		jud.PlayedPercentage = &pct
+	}
+	jf.UserData = jud
+
+	if full || it.Type == "Movie" || it.Type == "Episode" {
+		if it.Path != "" {
+			var streams []jellyfin.MediaStream
+			_ = json.Unmarshal([]byte(it.StreamsJSON), &streams)
+			defAudio := -1
+			for _, st := range streams {
+				if st.Type == "Audio" && st.IsDefault {
+					defAudio = st.Index
+					break
+				}
+			}
+			if defAudio < 0 {
+				for _, st := range streams {
+					if st.Type == "Audio" {
+						defAudio = st.Index
+						break
+					}
+				}
+			}
+			ms := jellyfin.MediaSource{
+				ID:                   it.ID,
+				Name:                 filepath.Base(it.Path),
+				Container:            it.Container,
+				Size:                 it.FileSize,
+				Bitrate:              it.Bitrate,
+				RunTimeTicks:         it.RunTimeTicks,
+				ETag:                 tag,
+				MediaStreams:         streams,
+				SupportsDirectPlay:   true,
+				SupportsDirectStream: true,
+				SupportsTranscoding:  true,
+			}
+			if defAudio >= 0 {
+				ms.DefaultAudioStreamIndex = &defAudio
+			}
+			jf.MediaSources = []jellyfin.MediaSource{ms}
+		}
+	}
+	if full {
+		if it.ChaptersJSON != "" && it.ChaptersJSON != "[]" {
+			_ = json.Unmarshal([]byte(it.ChaptersJSON), &jf.Chapters)
+		}
+		for _, p := range people {
+			jp := jellyfin.Person{ID: p.ID, Name: p.Name, Role: p.Role, Type: p.Kind}
+			if p.PhotoPath != "" && !strings.HasPrefix(p.PhotoPath, "http") {
+				jp.PrimaryImageTag = store.NativeID(p.PhotoPath)[:8]
+			}
+			jf.People = append(jf.People, jp)
+		}
+	}
+	return jf
+}
+
+func sortItems(items []jellyfin.Item, sortByRaw, sortOrder string) {
+	if len(items) < 2 {
+		return
+	}
+	primary := ""
+	if sortByRaw != "" {
+		primary = strings.ToLower(strings.TrimSpace(strings.Split(sortByRaw, ",")[0]))
+	}
+	if primary == "random" {
+		rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+		rng.Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] })
+		return
+	}
+	desc := strings.EqualFold(sortOrder, "Descending")
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		var cmp int
+		switch primary {
+		case "datecreated":
+			cmp = strings.Compare(a.DateCreated, b.DateCreated)
+		case "productionyear", "premieredate":
+			if a.ProductionYear != b.ProductionYear {
+				cmp = cmpInt(a.ProductionYear, b.ProductionYear)
+			} else {
+				cmp = strings.Compare(a.PremiereDate, b.PremiereDate)
+			}
+		case "communityrating":
+			cmp = cmpFloat(a.CommunityRating, b.CommunityRating)
+		case "criticrating":
+			cmp = cmpFloat(a.CriticRating, b.CriticRating)
+		case "runtime":
+			cmp = cmpInt64(a.RunTimeTicks, b.RunTimeTicks)
+		case "dateplayed":
+			da, db := "", ""
+			if a.UserData != nil {
+				da = a.UserData.LastPlayedDate
+			}
+			if b.UserData != nil {
+				db = b.UserData.LastPlayedDate
+			}
+			cmp = strings.Compare(da, db)
+		default:
+			cmp = strings.Compare(strings.ToLower(a.SortName), strings.ToLower(b.SortName))
+		}
+		if cmp == 0 {
+			return strings.ToLower(a.SortName) < strings.ToLower(b.SortName)
+		}
+		if desc {
+			return cmp > 0
+		}
+		return cmp < 0
+	})
+}
+
+func cmpInt(a, b int) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func cmpInt64(a, b int64) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func cmpFloat(a, b float64) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func intPtrVal(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func csvSet(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range splitCSV(s) {
+		out[strings.ToLower(p)] = true
+	}
+	return out
+}
+
+func anyInt64(v any) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case float64:
+		return int64(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return n
+	}
+	return 0
+}

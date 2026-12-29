@@ -229,7 +229,7 @@ func (s *Server) jfBundled(ctx context.Context, u *store.User) (*jfConn, error) 
 	}
 	jc := jellyfin.New(s.cfg.JellyfinURL, key, id, "pocket-watch")
 	jc.Version = Version
-	return &jfConn{c: jc, via: "bundled", public: s.cfg.JellyfinPublicURL, key: s.cfg.JellyfinURL + "|" + id, user: name, apiKey: true}, nil
+	return &jfConn{c: jc, jf: jc, via: "bundled", public: s.cfg.JellyfinPublicURL, key: s.cfg.JellyfinURL + "|" + id, user: name, jfUID: id, apiKey: true}, nil
 }
 
 func (s *Server) bundledUser(ctx context.Context, u *store.User, key string) (string, string, error) {
@@ -289,12 +289,22 @@ func bundledName(u *store.User) string {
 	return n
 }
 
-// handleBundledScan looks for new files now (admins, the bundled Jellyfin).
+// handleBundledScan looks for new files now (admins, native library or bundled Jellyfin).
 func (s *Server) handleBundledScan(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
+	if jc, err := s.jfFor(r.Context(), userFrom(r.Context())); err == nil && jc.native {
+		s.scanNativeSoon()
+		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "scanning": true})
+		return
+	}
 	if !s.bundledOn() {
+		if s.nativeAvailable() {
+			s.scanNativeSoon()
+			writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "scanning": true})
+			return
+		}
 		writeErr(w, http.StatusNotFound, "Pocket Watch did not come with its own Jellyfin here")
 		return
 	}

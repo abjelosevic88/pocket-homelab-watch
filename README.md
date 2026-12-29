@@ -1,6 +1,6 @@
 <p align="center"><img src="web/public/favicon.svg" width="72" alt=""></p>
 <h1 align="center">Pocket Watch</h1>
-<p align="center">Films and shows for the whole household, on top of Jellyfin: a fast player, continue watching and next up, a watch history it keeps from every Jellyfin app with stats, a watchlist, Jellyseerr requests that tell you when they arrive, upcoming episodes, and “what should we watch?” from a sentence.<br>Comes with its own Jellyfin, set up for you — or works with yours.</p>
+<p align="center">Films and shows for the whole household — with its own built-in media engine (Go + SQLite + FFmpeg with hardware transcoding) or switchable Jellyfin backend: a fast player, continue watching and next up, watch history with stats, a watchlist, Jellyseerr requests, upcoming episodes, and “what should we watch?” from a sentence.<br>One Go binary, one SQLite file, one volume. Part of the Pocket apps; works on its own too.</p>
 <p align="center">
   <a href="https://github.com/abjelosevic88/pocket-homelab-watch/actions"><img src="https://github.com/abjelosevic88/pocket-homelab-watch/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/abjelosevic88/pocket-homelab-watch/pkgs/container/pocket-homelab-watch"><img src="https://img.shields.io/badge/ghcr.io-amd64%20%7C%20arm64%20%7C%20armv7-blue" alt="image"></a>
@@ -43,30 +43,21 @@
   <img src="docs/screenshots/phone-show.png" width="240" alt="A show on a phone">
 </p>
 
-## Why on top of Jellyfin
+## Built-in Pocket library, or Jellyfin (switchable anytime)
 
-Jellyfin already does the server part very well — scanning, TMDB metadata and artwork, hardware transcoding,
-subtitles, trickplay, and the API every TV, phone and Infuse speaks. Pocket Watch doesn’t replace any of that: it
-plays your library *through* Jellyfin, with each person’s own account, and adds what the household around the films
-needs — what everyone actually watched (on every device), what they want to watch, what they asked for and when it
-arrived, what's coming next week, and help deciding on a Friday evening. Keep using Infuse or the TV app alongside:
-resume points and watched marks are shared. More in [docs/design.md](docs/design.md).
+**No Jellyfin needed:** Point `MOVIES_DIR` and `SHOWS_DIR` at your media folders and choose **Pocket library** under
+**Settings → Library**. Pocket Watch scans films, shows, `.nfo` metadata, local artwork and subtitles into SQLite,
+optionally enriches from TMDB, plays compatible files directly, and runs on-demand HLS remuxing and hardware-accelerated
+transcoding (Intel VAAPI / QSV, NVIDIA NVENC, Apple VideoToolbox, or software fallback via `jellyfin-ffmpeg7`, including
+HDR/Dolby Vision tone-mapping and subtitle burn-in). TV and mobile Jellyfin clients (Wholphin, Infuse, Swiftfin, Pocket
+Homelab) connect directly at `/jellyfin`.
 
-## Jellyfin included, or bring your own
+**Already run Jellyfin?** Keep using it — or switch per person under **Settings → Library** with a one-click
+**Move from Jellyfin to Pocket library** migrator that copies watched marks, resume points and favourites and relinks
+your history and watchlist without modifying Jellyfin.
 
-**No Jellyfin yet?** Pocket Watch can bring its own, and you never have to open it:
-
-- It runs next to Pocket Watch with no port of its own. Only the app talks to it.
-- On the first start Pocket Watch does Jellyfin's setup wizard for you: an administrator, an API key, and Films and
-  Shows libraries over two folders.
-- Everyone who signs in to Pocket Watch gets their own Jellyfin account automatically, so resume points and watched
-  marks stay theirs.
-- New files are picked up every 15 minutes, or right away with *Scan for new files*.
-
-**Already run Jellyfin?** Point Pocket Watch at it instead. It never changes a Jellyfin that is already set up;
-everyone signs in with their own account there.
-
-The same [docker-compose.yml](docker-compose.yml) does both: the bundled Jellyfin is its `jellyfin` profile.
+**Want the bundled Jellyfin instead?** The same [docker-compose.yml](docker-compose.yml) keeps the optional `jellyfin`
+profile.
 
 ## What it does
 

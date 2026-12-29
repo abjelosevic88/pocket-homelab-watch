@@ -32,14 +32,33 @@ import (
 //
 // With none of these the library stays empty and Settings → Jellyfin says why.
 
-// jfConn is how one request reaches the person's Jellyfin.
+// jfConn is how one request reaches the person's media library (built-in or Jellyfin).
 type jfConn struct {
-	c      *jellyfin.Client
-	via    string // direct | key | core | bundled
+	c      watchClient
+	jf     *jellyfin.Client // non-nil when backed by Jellyfin
+	native bool
+	via    string // native | direct | key | core | bundled
 	public string // what a browser opens ("Open in Jellyfin")
-	key    string // server URL + Jellyfin user: the history belongs to exactly this
-	user   string // the Jellyfin account's name
+	key    string // server URL + Jellyfin user (or "native|movies|shows")
+	user   string // account name
+	jfUID  string // Jellyfin user ID (empty when native)
 	apiKey bool   // an API key acts as an administrator: user data is written explicitly
+}
+
+func (s *Server) nativeAvailable() bool { return s.native != nil }
+
+func (s *Server) nativeDefault() bool {
+	if !s.nativeAvailable() {
+		return false
+	}
+	switch s.cfg.LibraryDriver {
+	case "native":
+		return true
+	case "jellyfin":
+		return false
+	default:
+		return s.cfg.JellyfinURL == "" && !s.bundledOn()
+	}
 }
 
 // errNoJellyfin means the person has no working way to Jellyfin.
@@ -102,25 +121,38 @@ func (s *Server) jfFor(ctx context.Context, u *store.User) (*jfConn, error) {
 		return nil, err
 	}
 	if c != nil && c.Kind == "off" {
-		return nil, &errNoJellyfin{"Jellyfin is switched off in Settings → Jellyfin"}
+		return nil, &errNoJellyfin{"your library is switched off in Settings → Library"}
+	}
+	if (c != nil && c.Kind == "native") || (c == nil && s.nativeDefault()) {
+		if !s.nativeAvailable() {
+			return nil, &errNoJellyfin{"the built-in Pocket library needs MOVIES_DIR or SHOWS_DIR to be set"}
+		}
+		acc := firstNonEmpty(strings.TrimSpace(u.Name), u.Email)
+		return &jfConn{
+			c:      &nativeBackend{s: s, u: u, account: acc},
+			native: true,
+			via:    "native",
+			key:    "native|" + s.native.MoviesDir() + "|" + s.native.ShowsDir(),
+			user:   acc,
+		}, nil
 	}
 	if c != nil && c.Kind == "bundled" || c == nil && s.bundledOn() {
 		if !s.bundledOn() {
-			return nil, &errNoJellyfin{"Pocket Watch no longer comes with its own Jellyfin here: sign in to Jellyfin in Settings → Jellyfin"}
+			return nil, &errNoJellyfin{"Pocket Watch no longer comes with its own Jellyfin here: switch to Pocket library or sign in to Jellyfin in Settings → Library"}
 		}
 		return s.jfBundled(ctx, u)
 	}
 	if c != nil && (c.Kind == "direct" || c.Kind == "key") {
 		base := s.serverBase(c)
 		if base == "" {
-			return nil, &errNoJellyfin{"no Jellyfin address: set JELLYFIN_URL on the server or enter one in Settings → Jellyfin"}
+			return nil, &errNoJellyfin{"no Jellyfin address: set JELLYFIN_URL on the server or enter one in Settings → Library"}
 		}
 		tok, err := s.open(c.Secret)
 		if err != nil {
 			return nil, &errNoJellyfin{err.Error()}
 		}
 		if tok == "" || c.JFUserID == "" {
-			return nil, &errNoJellyfin{"sign in to Jellyfin again in Settings → Jellyfin"}
+			return nil, &errNoJellyfin{"sign in to Jellyfin again in Settings → Library"}
 		}
 		public := s.cfg.JellyfinPublicURL
 		if c.ServerURL != "" {
@@ -128,11 +160,11 @@ func (s *Server) jfFor(ctx context.Context, u *store.User) (*jfConn, error) {
 		}
 		jc := jellyfin.New(base, tok, c.JFUserID, firstNonEmpty(c.DeviceID, "pocket-watch"))
 		jc.Version = Version
-		return &jfConn{c: jc, via: c.Kind, public: firstNonEmpty(public, base), key: base + "|" + c.JFUserID, user: c.Username, apiKey: c.Kind == "key"}, nil
+		return &jfConn{c: jc, jf: jc, via: c.Kind, public: firstNonEmpty(public, base), key: base + "|" + c.JFUserID, user: c.Username, jfUID: c.JFUserID, apiKey: c.Kind == "key"}, nil
 	}
 	// kind core, or nothing chosen yet: Pocket Core when the box has one
 	if !s.core.Configured() {
-		return nil, &errNoJellyfin{"sign in to Jellyfin in Settings → Jellyfin"}
+		return nil, &errNoJellyfin{"sign in to Jellyfin or switch to Pocket library in Settings → Library"}
 	}
 	cred, err := s.core.ServiceFor(ctx, u.Email, "jellyfin")
 	if err != nil {
@@ -158,7 +190,7 @@ func (s *Server) jfFor(ctx context.Context, u *store.User) (*jfConn, error) {
 		}
 		jc.UserID, name = id, n
 	}
-	return &jfConn{c: jc, via: "core", public: firstNonEmpty(cred.PublicURL, s.cfg.JellyfinPublicURL, cred.URL), key: strings.TrimRight(cred.URL, "/") + "|" + jc.UserID, user: name, apiKey: jc.UserID != "" && cred.Fields["USER_ID"] != ""}, nil
+	return &jfConn{c: jc, jf: jc, via: "core", public: firstNonEmpty(cred.PublicURL, s.cfg.JellyfinPublicURL, cred.URL), key: strings.TrimRight(cred.URL, "/") + "|" + jc.UserID, user: name, jfUID: jc.UserID, apiKey: jc.UserID != "" && cred.Fields["USER_ID"] != ""}, nil
 }
 
 // coreTokenUser finds the Jellyfin account a Core-held token belongs to (cached).
@@ -225,6 +257,15 @@ func (s *Server) handleConnection(w http.ResponseWriter, r *http.Request) {
 		"sync":            s.store.GetSync(ctx, u.ID),
 		"syncing":         s.isSyncing(u.ID),
 		"bundled":         s.bundledOn(),
+		"native":          s.nativeAvailable(),
+		"driver":          s.cfg.LibraryDriver,
+		"movies_dir":      s.cfg.MoviesDir,
+		"shows_dir":       s.cfg.ShowsDir,
+	}
+	if s.native != nil {
+		scanning, lastScan, lastErr := s.native.Status()
+		out["native_scan"] = map[string]any{"scanning": scanning, "last_scan": lastScan, "error": lastErr}
+		out["hwaccel"] = s.native.HWStatus()
 	}
 	if s.bundledOn() && u.Role == "admin" {
 		// for Jellyfin's own dashboard, where its port is published
@@ -233,7 +274,10 @@ func (s *Server) handleConnection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	mode := "core"
-	if s.bundledOn() {
+	switch {
+	case s.nativeDefault():
+		mode = "native"
+	case s.bundledOn():
 		mode = "bundled"
 	}
 	if c != nil {
@@ -243,7 +287,7 @@ func (s *Server) handleConnection(w http.ResponseWriter, r *http.Request) {
 		}
 		out["username"] = c.Username
 		out["custom_url"] = c.ServerURL
-	} else if !s.core.Configured() && !s.bundledOn() {
+	} else if !s.nativeDefault() && !s.core.Configured() && !s.bundledOn() {
 		mode = "direct"
 	}
 	out["mode"] = mode
@@ -304,7 +348,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	old, _ := s.store.GetConnection(ctx, u.ID)
 	switch in.Mode {
-	case "off", "core", "bundled":
+	case "off", "core", "bundled", "native":
 		if in.Mode == "core" && !s.core.Configured() {
 			writeErr(w, http.StatusBadRequest, "there is no Pocket Core on this box")
 			return
@@ -313,10 +357,20 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "Pocket Watch did not come with its own Jellyfin here")
 			return
 		}
-		s.signOutOld(ctx, old)
+		if in.Mode == "native" && !s.nativeAvailable() {
+			writeErr(w, http.StatusBadRequest, "the built-in Pocket library needs MOVIES_DIR or SHOWS_DIR to be set")
+			return
+		}
+		// Keep previous Jellyfin credentials if switching to native? We only sign out when leaving direct for another Jellyfin mode.
+		if in.Mode != "native" {
+			s.signOutOld(ctx, old)
+		}
 		if err := s.store.SaveConnection(ctx, &store.Connection{UserID: u.ID, Kind: in.Mode}); err != nil {
 			s.fail(w, err, "save connection")
 			return
+		}
+		if in.Mode == "native" && s.store.NativeItemCount(ctx) == 0 {
+			s.scanNativeSoon()
 		}
 	case "direct":
 		base, custom, ok := s.pickBase(w, in.URL)
@@ -341,7 +395,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	default:
-		writeErr(w, http.StatusBadRequest, "mode is direct, core, bundled or off")
+		writeErr(w, http.StatusBadRequest, "mode is native, direct, core, bundled or off")
 		return
 	}
 	s.historySoon(u.ID)

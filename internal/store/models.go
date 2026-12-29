@@ -154,4 +154,8 @@ type Settings struct {
 	SubtitlesMode   string `json:"subtitles_mode"`
 	SubtitlesAPIURL string `json:"subtitles_api_url"`
 	SubtitlesToken  string `json:"subtitles_token"`
+
+	// Built-in Pocket library settings (admins).
+	TMDBAPIKey string `json:"tmdb_api_key"`
+	HWAccel    string `json:"hwaccel"` // auto | qsv | vaapi | nvenc | videotoolbox | none
 }

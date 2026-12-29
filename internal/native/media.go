@@ -1,0 +1,335 @@
+package native
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/abjelosevic88/pocket-homelab-watch/internal/jellyfin"
+)
+
+// ServeImage serves artwork for a native item or person, generating an episode still via FFmpeg if needed.
+func (e *Engine) ServeImage(w http.ResponseWriter, r *http.Request, id, imgType string) bool {
+	ctx := r.Context()
+	// Check person first if not an item.
+	it, err := e.store.GetNativeItem(ctx, id)
+	if err != nil {
+		if p, perr := e.store.GetNativePerson(ctx, id); perr == nil && p.PhotoPath != "" {
+			if strings.HasPrefix(p.PhotoPath, "http://") || strings.HasPrefix(p.PhotoPath, "https://") {
+				return false
+			}
+			return serveImageFile(w, r, p.PhotoPath)
+		}
+		return false
+	}
+
+	var path string
+	switch imgType {
+	case "Primary":
+		if it.Type == "Episode" {
+			path = it.ThumbPath
+			if path == "" && it.Path != "" && e.ffmpegBin != "" {
+				path = e.ensureEpisodeThumb(ctx, it.ID, it.Path, it.RunTimeTicks)
+			}
+			if path == "" {
+				path = it.PosterPath
+			}
+		} else {
+			path = it.PosterPath
+		}
+	case "Backdrop":
+		path = it.BackdropPath
+		if path == "" {
+			path = it.ThumbPath
+		}
+	case "Thumb":
+		path = it.ThumbPath
+		if path == "" {
+			path = it.BackdropPath
+		}
+		if path == "" && it.Type == "Episode" && it.Path != "" && e.ffmpegBin != "" {
+			path = e.ensureEpisodeThumb(ctx, it.ID, it.Path, it.RunTimeTicks)
+		}
+	case "Logo":
+		path = it.LogoPath
+	default:
+		path = it.PosterPath
+	}
+	if path == "" {
+		return false
+	}
+	return serveImageFile(w, r, path)
+}
+
+func serveImageFile(w http.ResponseWriter, r *http.Request, path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	if r.URL.Query().Get("tag") != "" {
+		w.Header().Set("Cache-Control", "private, max-age=2592000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, filepath.Base(path), fi.ModTime(), f)
+	return true
+}
+
+func (e *Engine) ensureEpisodeThumb(ctx context.Context, itemID, videoPath string, runtimeTicks int64) string {
+	dst := filepath.Join(e.artDir, itemID+"_still.jpg")
+	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 {
+		return dst
+	}
+	seekSec := 120
+	if rt := int(runtimeTicks / jellyfin.Ticks); rt > 30 {
+		seekSec = rt / 10
+		if seekSec > 300 {
+			seekSec = 300
+		}
+	}
+	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tmp := dst + ".tmp.jpg"
+	cmd := exec.CommandContext(tctx, e.ffmpegBin,
+		"-hide_banner", "-loglevel", "error",
+		"-ss", strconv.Itoa(seekSec),
+		"-i", videoPath,
+		"-vframes", "1",
+		"-vf", "scale=640:-2",
+		"-q:v", "4",
+		"-y", tmp,
+	)
+	if err := cmd.Run(); err != nil {
+		_ = os.Remove(tmp)
+		return ""
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return ""
+	}
+	return dst
+}
+
+// ServeDirectStream serves the original video file with full HTTP byte-range support.
+func (e *Engine) ServeDirectStream(w http.ResponseWriter, r *http.Request, itemID string) error {
+	it, err := e.store.GetNativeItem(r.Context(), itemID)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(it.Path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if ct := videoMIME(it.Container); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, filepath.Base(it.Path), fi.ModTime(), f)
+	return nil
+}
+
+func videoMIME(container string) string {
+	switch strings.ToLower(container) {
+	case "mp4", "m4v":
+		return "video/mp4"
+	case "mkv", "matroska":
+		return "video/x-matroska"
+	case "webm":
+		return "video/webm"
+	case "mov":
+		return "video/quicktime"
+	case "avi":
+		return "video/x-msvideo"
+	case "ts", "m2ts":
+		return "video/mp2t"
+	}
+	return "application/octet-stream"
+}
+
+// ServeSubtitle serves an external or embedded subtitle track as WebVTT (or its raw format).
+// Embedded text tracks are batch-extracted once per video file and cached under DATA_DIR/native-subs,
+// avoiding Jellyfin's slow per-request MKV subtitle extraction delay.
+func (e *Engine) ServeSubtitle(w http.ResponseWriter, r *http.Request, itemID string, streamIdx int, wantFmt string) error {
+	ctx := r.Context()
+	it, err := e.store.GetNativeItem(ctx, itemID)
+	if err != nil {
+		return err
+	}
+	streams := decodeStreams(it.StreamsJSON)
+	var target *jellyfin.MediaStream
+	for i := range streams {
+		if streams[i].Type == "Subtitle" && streams[i].Index == streamIdx {
+			target = &streams[i]
+			break
+		}
+	}
+	if target == nil {
+		return os.ErrNotExist
+	}
+	wantFmt = strings.ToLower(strings.TrimPrefix(wantFmt, "."))
+	if wantFmt == "" {
+		wantFmt = "vtt"
+	}
+
+	if target.IsExternal && target.Path != "" {
+		if wantFmt == "vtt" {
+			ext := strings.ToLower(filepath.Ext(target.Path))
+			switch ext {
+			case ".vtt":
+				w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+				http.ServeFile(w, r, target.Path)
+				return nil
+			case ".srt":
+				raw, err := os.ReadFile(target.Path)
+				if err != nil {
+					return err
+				}
+				w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache") // Pocket Subtitles may nudge .srt files
+				_, _ = w.Write([]byte(SRTToWebVTT(string(raw))))
+				return nil
+			}
+		} else {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			http.ServeFile(w, r, target.Path)
+			return nil
+		}
+	}
+
+	// Embedded text track (or external .ass/.ssa converted to VTT): extract & cache via FFmpeg.
+	cached, err := e.ensureExtractedSub(ctx, it.ID, it.Path, it.ModTime, streams, target)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	http.ServeFile(w, r, cached)
+	return nil
+}
+
+func (e *Engine) itemSubLock(itemID string) *sync.Mutex {
+	e.subMu.Lock()
+	defer e.subMu.Unlock()
+	m := e.subLocks[itemID]
+	if m == nil {
+		m = &sync.Mutex{}
+		e.subLocks[itemID] = m
+	}
+	return m
+}
+
+func (e *Engine) ensureExtractedSub(ctx context.Context, itemID, videoPath string, videoMod int64, streams []jellyfin.MediaStream, target *jellyfin.MediaStream) (string, error) {
+	if e.ffmpegBin == "" {
+		return "", fmt.Errorf("ffmpeg not available")
+	}
+	dir := filepath.Join(e.subsDir, itemID)
+	dst := filepath.Join(dir, strconv.Itoa(target.Index)+".vtt")
+	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 && fi.ModTime().Unix() >= videoMod {
+		return dst, nil
+	}
+	mu := e.itemSubLock(itemID)
+	mu.Lock()
+	defer mu.Unlock()
+	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 && fi.ModTime().Unix() >= videoMod {
+		return dst, nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+
+	tctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+
+	// External .ass/.ssa conversion (single input).
+	if target.IsExternal && target.Path != "" {
+		tmp := dst + ".tmp"
+		cmd := exec.CommandContext(tctx, e.ffmpegBin, "-hide_banner", "-loglevel", "error", "-y", "-i", target.Path, "-f", "webvtt", tmp)
+		if err := cmd.Run(); err != nil {
+			_ = os.Remove(tmp)
+			return "", err
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.Remove(tmp)
+			return "", err
+		}
+		return dst, nil
+	}
+
+	// Single-pass batch extraction of ALL embedded text subtitle tracks in the container!
+	args := []string{"-hide_banner", "-loglevel", "error", "-y", "-i", videoPath}
+	var outputs [][2]string
+	for _, st := range streams {
+		if st.Type == "Subtitle" && !st.IsExternal && st.IsTextSubtitleStream {
+			finalPath := filepath.Join(dir, strconv.Itoa(st.Index)+".vtt")
+			tmpPath := finalPath + ".tmp"
+			args = append(args, "-map", fmt.Sprintf("0:%d", st.Index), "-f", "webvtt", tmpPath)
+			outputs = append(outputs, [2]string{tmpPath, finalPath})
+		}
+	}
+	if len(outputs) == 0 {
+		return "", os.ErrNotExist
+	}
+	cmd := exec.CommandContext(tctx, e.ffmpegBin, args...)
+	if err := cmd.Run(); err != nil {
+		for _, pair := range outputs {
+			_ = os.Remove(pair[0])
+		}
+		return "", err
+	}
+	for _, pair := range outputs {
+		if err := os.Rename(pair[0], pair[1]); err != nil {
+			_ = os.Remove(pair[0])
+		}
+	}
+	return dst, nil
+}
+
+var reSRTTiming = regexp.MustCompile(`^(\d{1,2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}),(\d{3})(.*)$`)
+
+// SRTToWebVTT converts SubRip (.srt) text to WebVTT instantly in pure Go.
+func SRTToWebVTT(srt string) string {
+	srt = strings.TrimPrefix(srt, "\xef\xbb\xbf") // strip UTF-8 BOM
+	srt = strings.ReplaceAll(srt, "\r\n", "\n")
+	srt = strings.ReplaceAll(srt, "\r", "\n")
+	lines := strings.Split(srt, "\n")
+	var b strings.Builder
+	b.Grow(len(srt) + 16)
+	b.WriteString("WEBVTT\n\n")
+	for _, line := range lines {
+		if m := reSRTTiming.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			start, end := padHour(m[1]), padHour(m[3])
+			fmt.Fprintf(&b, "%s.%s --> %s.%s%s\n", start, m[2], end, m[4], m[5])
+			continue
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func padHour(hms string) string {
+	if len(hms) == 7 { // H:MM:SS
+		return "0" + hms
+	}
+	return hms
+}

@@ -76,8 +76,19 @@ func gatewayError(w http.ResponseWriter, status int, msg string) {
 // handleGateway answers /jellyfin/* for Jellyfin apps.
 func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	path := "/" + chi.URLParam(r, "*")
+	if v, err := url.PathUnescape(path); err == nil {
+		path = v
+	}
+	if strings.Contains(path, "..") {
+		http.NotFound(w, r)
+		return
+	}
 	tok, inQuery := gatewayToken(r)
 	if tok == "" {
+		if s.handleGatewayPublic(w, r, path) {
+			return
+		}
 		gatewayError(w, http.StatusUnauthorized, "sign in with a Pocket Watch token")
 		return
 	}
@@ -95,12 +106,8 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 		gatewayError(w, http.StatusBadGateway, "Pocket Watch could not reach Jellyfin")
 		return
 	}
-	path := "/" + chi.URLParam(r, "*")
-	if v, err := url.PathUnescape(path); err == nil {
-		path = v
-	}
-	if strings.Contains(path, "..") {
-		http.NotFound(w, r)
+	if jc.native {
+		s.handleNativeGateway(w, r, u, jc, tok, path)
 		return
 	}
 	read := r.Method == http.MethodGet || r.Method == http.MethodHead
@@ -122,7 +129,7 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 	// A player that authenticates in the URL follows the URLs Jellyfin writes into
 	// playlists, so those must carry a token too: Jellyfin's, swapped below.
 	if inQuery {
-		q.Set("api_key", jc.c.Token)
+		q.Set("api_key", jc.jf.Token)
 	}
 	hdr := http.Header{}
 	for k, vs := range r.Header {
@@ -144,7 +151,7 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 		}
 		body = bytes.NewReader(b)
 	}
-	res, err := jc.c.RawBody(ctx, r.Method, path, q.Encode(), hdr, body)
+	res, err := jc.jf.RawBody(ctx, r.Method, path, q.Encode(), hdr, body)
 	if err != nil {
 		if ctx.Err() == nil {
 			gatewayError(w, http.StatusBadGateway, "Jellyfin unreachable")
@@ -170,7 +177,7 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		raw = swapToken(raw, jc.c.Token, tok)
+		raw = swapToken(raw, jc.jf.Token, tok)
 		if strings.HasSuffix(path, ".m3u8") {
 			w.Header().Set("Cache-Control", "no-store")
 		}
@@ -212,7 +219,7 @@ func swapToken(b []byte, jf, client string) []byte {
 
 // gatewaySelf answers /Users and /Users/Me with the person's own Jellyfin user.
 func (s *Server) gatewaySelf(w http.ResponseWriter, r *http.Request, jc *jfConn, list bool) {
-	res, err := jc.c.RawBody(r.Context(), http.MethodGet, "/Users/"+url.PathEscape(jc.c.UserID), "", nil, nil)
+	res, err := jc.jf.RawBody(r.Context(), http.MethodGet, "/Users/"+url.PathEscape(jc.jf.UserID), "", nil, nil)
 	if err != nil {
 		gatewayError(w, http.StatusBadGateway, "Jellyfin unreachable")
 		return

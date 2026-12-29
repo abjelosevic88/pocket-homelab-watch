@@ -78,6 +78,12 @@ func (s *Server) syncUser(ctx context.Context, uid int64) error {
 	if err != nil {
 		return err
 	}
+	if jc.native {
+		// On the built-in Pocket library, watch history is written directly as playback happens.
+		st := s.store.GetSync(ctx, uid)
+		st.ServerKey, st.Backfilled, st.SyncedAt, st.Error = jc.key, true, store.Now(), ""
+		return s.store.SaveSync(ctx, uid, st)
+	}
 	settings, _ := s.store.GetSettings(ctx, uid)
 	st := s.store.GetSync(ctx, uid)
 	if st.ServerKey != jc.key {

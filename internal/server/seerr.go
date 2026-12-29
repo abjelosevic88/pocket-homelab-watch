@@ -93,16 +93,20 @@ func seerrQuery(v url.Values) string { return strings.ReplaceAll(v.Encode(), "+"
 
 type seerrUser struct {
 	ID             int    `json:"id"`
+	Email          string `json:"email"`
 	DisplayName    string `json:"displayName"`
 	JellyfinUserID string `json:"jellyfinUserId"`
 	Permissions    int    `json:"permissions"`
 }
 
-// seerrUserFor finds the person's Jellyseerr user by their Jellyfin account;
-// with create, a missing one is imported from Jellyfin (Jellyseerr's own
-// "Import Jellyfin users").
+// seerrUserFor finds the person's Jellyseerr user by their Jellyfin account (or by email
+// when using Pocket Watch's built-in library); with create, a missing one is imported from Jellyfin.
 func (s *Server) seerrUserFor(ctx context.Context, c *seerr, jc *jfConn, create bool) (int, error) {
-	key := "seerr-user:" + jc.c.UserID
+	cacheID := jc.jfUID
+	if cacheID == "" {
+		cacheID = "native:" + strings.ToLower(jc.user)
+	}
+	key := "seerr-user:" + cacheID
 	if v, at, ok := s.store.CacheGet(ctx, key); ok && fresh(at, 24*time.Hour) {
 		if n, _ := strconv.Atoi(v); n > 0 {
 			return n, nil
@@ -115,24 +119,40 @@ func (s *Server) seerrUserFor(ctx context.Context, c *seerr, jc *jfConn, create 
 		return 0, err
 	}
 	norm := func(id string) string { return strings.ToLower(strings.ReplaceAll(id, "-", "")) }
-	for _, u := range page.Results {
-		if norm(u.JellyfinUserID) == norm(jc.c.UserID) {
-			_ = s.store.CachePut(ctx, key, strconv.Itoa(u.ID))
-			return u.ID, nil
+	if jc.jfUID != "" {
+		for _, u := range page.Results {
+			if norm(u.JellyfinUserID) == norm(jc.jfUID) {
+				_ = s.store.CachePut(ctx, key, strconv.Itoa(u.ID))
+				return u.ID, nil
+			}
 		}
-	}
-	if !create {
+		if !create {
+			return 0, errNoSeerrUser
+		}
+		var made []seerrUser
+		if err := c.do(ctx, http.MethodPost, "/user/import-from-jellyfin", "", map[string]any{"jellyfinUserIds": []string{jc.jfUID}}, &made); err != nil {
+			return 0, fmt.Errorf("you have no Jellyseerr account yet and making one failed: %w", err)
+		}
+		for _, u := range made {
+			if norm(u.JellyfinUserID) == norm(jc.jfUID) || len(made) == 1 {
+				_ = s.store.CachePut(ctx, key, strconv.Itoa(u.ID))
+				return u.ID, nil
+			}
+		}
 		return 0, errNoSeerrUser
 	}
-	var made []seerrUser
-	if err := c.do(ctx, http.MethodPost, "/user/import-from-jellyfin", "", map[string]any{"jellyfinUserIds": []string{jc.c.UserID}}, &made); err != nil {
-		return 0, fmt.Errorf("you have no Jellyseerr account yet and making one failed: %w", err)
-	}
-	for _, u := range made {
-		if norm(u.JellyfinUserID) == norm(jc.c.UserID) || len(made) == 1 {
-			_ = s.store.CachePut(ctx, key, strconv.Itoa(u.ID))
-			return u.ID, nil
+	// Native mode: match Jellyseerr user by email or display name (fallback to first admin).
+	if cur := userFrom(ctx); cur != nil {
+		for _, u := range page.Results {
+			if strings.EqualFold(u.Email, cur.Email) || strings.EqualFold(u.DisplayName, cur.Name) {
+				_ = s.store.CachePut(ctx, key, strconv.Itoa(u.ID))
+				return u.ID, nil
+			}
 		}
+	}
+	if len(page.Results) > 0 {
+		_ = s.store.CachePut(ctx, key, strconv.Itoa(page.Results[0].ID))
+		return page.Results[0].ID, nil
 	}
 	return 0, errNoSeerrUser
 }

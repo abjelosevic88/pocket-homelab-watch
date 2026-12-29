@@ -44,6 +44,22 @@ type Config struct {
 	OIDCName         string // button label
 	OIDCAutoCreate   bool   // unknown emails get a member account
 
+	// Built-in Pocket library engine (optional Jellyfin replacement).
+	// When MOVIES_DIR or SHOWS_DIR is set, Pocket Watch can scan, serve, and
+	// transcode media directly with Go + SQLite + FFmpeg. Each person can
+	// switch between the built-in Pocket library and Jellyfin in Settings.
+	MoviesDir       string
+	ShowsDir        string
+	ExtraMoviesDirs []string
+	ExtraShowsDirs  []string
+	LibraryDriver   string // auto | native | jellyfin
+	FFmpegPath      string
+	FFprobePath     string
+	HWAccel         string // auto | qsv | vaapi | nvenc | videotoolbox | none
+	TMDBAPIKey      string
+	TranscodeDir    string
+	NativeScanEvery time.Duration
+
 	// Jellyfin. Each person signs in with their own account (password or
 	// Quick Connect); with Pocket Core the account can come from Core instead.
 	JellyfinURL       string
@@ -177,6 +193,18 @@ func Load() (*Config, error) {
 		OIDCName:             env("OIDC_NAME", "single sign-on"),
 		OIDCAutoCreate:       envBool("OIDC_AUTO_CREATE", true),
 
+		MoviesDir:       strings.TrimRight(env("MOVIES_DIR", ""), "/"),
+		ShowsDir:        strings.TrimRight(env("SHOWS_DIR", ""), "/"),
+		ExtraMoviesDirs: envList("EXTRA_MOVIES_DIRS"),
+		ExtraShowsDirs:  envList("EXTRA_SHOWS_DIRS"),
+		LibraryDriver:   strings.ToLower(env("LIBRARY_DRIVER", "auto")),
+		FFmpegPath:      env("FFMPEG_PATH", ""),
+		FFprobePath:     env("FFPROBE_PATH", ""),
+		HWAccel:         strings.ToLower(env("HWACCEL", "auto")),
+		TMDBAPIKey:      env("TMDB_API_KEY", ""),
+		TranscodeDir:    env("TRANSCODE_DIR", dataDir+"/transcode"),
+		NativeScanEvery: envDuration("NATIVE_SCAN_EVERY", 15*time.Minute),
+
 		JellyfinURL:       strings.TrimRight(env("JELLYFIN_URL", ""), "/"),
 		JellyfinPublicURL: strings.TrimRight(env("JELLYFIN_PUBLIC_URL", ""), "/"),
 		JellyfinBundled:   bundledMode(env("JELLYFIN_BUNDLED", "")),
@@ -232,7 +260,32 @@ func Load() (*Config, error) {
 	if c.SyncEvery < time.Minute {
 		c.SyncEvery = time.Minute
 	}
+	if c.NativeScanEvery < time.Minute {
+		c.NativeScanEvery = time.Minute
+	}
+	switch c.LibraryDriver {
+	case "", "auto", "native", "jellyfin":
+	default:
+		return nil, fmt.Errorf("LIBRARY_DRIVER must be auto, native or jellyfin (got %q)", c.LibraryDriver)
+	}
+	if c.LibraryDriver == "" {
+		c.LibraryDriver = "auto"
+	}
 	return c, nil
+}
+
+func envList(key string) []string {
+	v := env(key, "")
+	if v == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimRight(strings.TrimSpace(p), "/"); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func bundledMode(v string) string {

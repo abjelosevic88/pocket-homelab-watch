@@ -68,6 +68,13 @@ func (s *Server) Router() http.Handler {
 				r.Post("/connection/quick-connect", s.handleQuickConnectStart)
 				r.Get("/connection/quick-connect", s.handleQuickConnectPoll)
 				r.Post("/connection/scan", s.handleBundledScan)
+				r.Get("/sources", s.handleListSources)
+				r.Post("/sources", s.handleCreateSource)
+				r.Put("/sources/{id}", s.handleUpdateSource)
+				r.Delete("/sources/{id}", s.handleDeleteSource)
+				r.Post("/sources/{id}/scan", s.handleScanSource)
+				r.Get("/migrate/jellyfin/preview", s.handleMigrateJellyfinPreview)
+				r.Post("/migrate/jellyfin", s.handleMigrateJellyfin)
 				r.Get("/sync", s.handleSyncStatus)
 				r.Post("/sync", s.handleSyncNow)
 

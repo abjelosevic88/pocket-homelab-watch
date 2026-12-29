@@ -61,9 +61,29 @@ export interface PlayInfo {
   next?: Title; prev?: Title; subtitles_tool?: string
 }
 
+export interface HWAccelStatus {
+  requested: string; active: string; available: string[]; detail: string
+  render_device?: string; has_tonemap: boolean; ffmpeg_found: boolean; ffmpeg_version?: string
+}
+
+export interface NativeSource {
+  id: string; name: string; kind: 'movie' | 'series'; path: string; enabled: boolean
+  item_count: number; last_scan: string; last_error: string; created_at: string
+}
+
+export interface NativeSourcesResponse {
+  movies: { name: string; path: string; count: number; last_scan: string; last_error: string }
+  shows: { name: string; path: string; count: number; episodes: number; last_scan: string; last_error: string }
+  scanning: boolean
+  sources: NativeSource[]
+}
+
 export interface Connection {
-  mode: 'core' | 'direct' | 'bundled' | 'off'; connected: boolean; message?: string; via?: 'direct' | 'key' | 'core' | 'bundled'; api_key?: boolean; account?: string; admin?: boolean
+  mode: 'native' | 'core' | 'direct' | 'bundled' | 'off'; connected: boolean; message?: string; via?: 'native' | 'direct' | 'key' | 'core' | 'bundled'; api_key?: boolean; account?: string; admin?: boolean
   bundled: boolean; bundled_admin?: { user: string; password: string }
+  native?: boolean; driver?: string; movies_dir?: string; shows_dir?: string
+  native_scan?: { scanning: boolean; last_scan: string; error: string }
+  hwaccel?: HWAccelStatus
   server_name?: string; server_version?: string; public_url?: string; username?: string; custom_url?: string; server_url: boolean; quick_connect?: boolean
   core: boolean; core_configured: boolean; counts?: { MovieCount: number; SeriesCount: number; EpisodeCount: number }; sync: SyncState; syncing: boolean
 }
@@ -77,6 +97,7 @@ export interface Settings {
   setup_complete: boolean; base_url: string; jellyfin_url: boolean; jellyfin_public_url: string; requests: boolean; upcoming: boolean; seerr_link: string; leaving?: number
   seerr_url?: string; seerr_public_url?: string; seerr_key?: string; sonarr_url?: string; sonarr_key?: string; radarr_url?: string; radarr_key?: string; subtitles_url?: string
   subtitles_mode?: '' | 'core' | 'direct' | 'off'; seerr_mode?: string; sonarr_mode?: string; radarr_mode?: string; subtitles_api_url?: string; subtitles_token?: string; subtitles_mode_effective?: string; cleanup_manual_days?: number
+  tmdb_api_key?: string; hwaccel?: string
 }
 
 export interface CleanupCondition { field: string; op: string; value: string }

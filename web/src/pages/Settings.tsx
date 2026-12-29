@@ -3,7 +3,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { api, V1 } from '../lib/api'
 import { useApp } from '../lib/app-context'
-import type { APIToken, Connection, Settings as SettingsT, User } from '../lib/types'
+import type { APIToken, Connection, NativeSource, NativeSourcesResponse, Settings as SettingsT, User } from '../lib/types'
 import { DATE_FORMATS, TIME_FORMATS, fmtBytes, fmtDateTime, type DateFormat, type TimeFormat } from '../lib/format'
 import { Avatar, Confirm, CoreHint, Field, Loading, Modal, Segmented, SettingRow, Spinner, Switch, Tabs, errMsg, useAsync, useIsMobile, useToast } from '../components/ui'
 import { Icon } from '../components/icons'
@@ -12,11 +12,12 @@ import { ShortcutsSheet } from '../components/ShortcutsSheet'
 import { PocketModelSelect } from '../components/PocketModelSelect'
 import { AIStatusLine, useAIStatus } from '../components/Tonight'
 import { Cleanup } from '../components/Cleanup'
+import { MigrateJellyfinModal } from '../components/MigrateJellyfin'
 
 type TabId = 'jellyfin' | 'playback' | 'history' | 'ai' | 'notifications' | 'services' | 'cleanup' | 'profile' | 'people' | 'tokens' | 'data' | 'about'
 
 const TABS: { id: TabId; label: string; icon: string; sub: string; admin?: boolean }[] = [
-  { id: 'jellyfin', label: 'Jellyfin', icon: 'server', sub: 'Your Jellyfin account: Pocket Watch plays with it, so resume points and watched marks stay yours everywhere.' },
+  { id: 'jellyfin', label: 'Library', icon: 'server', sub: 'Choose Pocket Watch’s built-in library or connect to Jellyfin. Switch back and forth at any time.' },
   { id: 'playback', label: 'Playback', icon: 'play-circle', sub: 'Quality, audio and subtitle languages, skipping intros, the next episode.' },
   { id: 'history', label: 'History & upcoming', icon: 'history', sub: 'Where your history comes from, and which shows count as yours.' },
   { id: 'ai', label: 'AI', icon: 'sparkles', sub: 'Who answers “What should we watch?”.' },
@@ -124,14 +125,15 @@ function useTester() {
   return { run, status }
 }
 
-// ---------- Jellyfin ----------
+// ---------- Library (Pocket library or Jellyfin) ----------
 
 function JellyfinAccount() {
   const { toast } = useToast()
-  const { settings } = useApp()
+  const { settings, user } = useApp()
   const [c, setC] = useState<Connection | null>(null)
   const [mode, setMode] = useState<Connection['mode']>('direct')
   const [showPw, setShowPw] = useState(false)
+  const [migrateOpen, setMigrateOpen] = useState(false)
   const [how, setHow] = useState<'password' | 'quick'>('password')
   const [form, setForm] = useState({ url: '', username: '', password: '' })
   const [busy, setBusy] = useState(false)
@@ -140,9 +142,10 @@ function JellyfinAccount() {
   const load = () => api.get<Connection>(`${V1}/connection`).then(x => { setC(x); setMode(x.mode); setForm(f => ({ ...f, url: x.custom_url || '', username: x.username || x.account || '' })) }).catch(e => toast(errMsg(e), 'err'))
   useEffect(() => { load(); return () => window.clearInterval(poll.current) }, []) // eslint-disable-line react-hooks/exhaustive-deps
   if (!c) return <Loading />
+  const isAdmin = user?.role === 'admin'
   const save = async (m = mode) => {
     setBusy(true)
-    try { const x = await api.put<Connection>(`${V1}/connection`, { mode: m, ...form }); setC(x); setMode(x.mode); setForm(f => ({ ...f, password: '' })); toast(x.connected ? 'Signed in — reading what you watched' : x.message || 'Saved', x.connected ? 'ok' : 'err') } catch (e) { toast(errMsg(e), 'err') } finally { setBusy(false) }
+    try { const x = await api.put<Connection>(`${V1}/connection`, { mode: m, ...form }); setC(x); setMode(x.mode); setForm(f => ({ ...f, password: '' })); toast(x.connected ? (x.via === 'native' ? 'Switched to Pocket library' : 'Signed in — reading what you watched') : x.message || 'Saved', x.connected ? 'ok' : 'err') } catch (e) { toast(errMsg(e), 'err') } finally { setBusy(false) }
   }
   const quick = async () => {
     setBusy(true)
@@ -159,21 +162,38 @@ function JellyfinAccount() {
     } catch (e) { toast(errMsg(e), 'err') } finally { setBusy(false) }
   }
   const s = c.sync
+  const base = settings?.base_url || window.location.origin
   return (
     <div className="stack loose">
-      <Section title="Your Jellyfin account" icon="server" actions={<span className={`badge ${c.connected ? 'ok' : 'warn'}`}>{c.connected ? `connected${c.via === 'core' ? ' · Pocket Core' : ''}` : 'not connected'}</span>}
-        sub="Pocket Watch watches with your own account, so resume points, watched marks and favourites stay yours, and the TV, phone and Infuse agree with it.">
+      <Section title="Your video library" icon="server" actions={<span className={`badge ${c.connected ? 'ok' : 'warn'}`}>{c.connected ? (c.via === 'native' ? 'Pocket library' : `connected${c.via === 'core' ? ' · Pocket Core' : ''}`) : 'not connected'}</span>}
+        sub="Pocket Watch can stream straight from your Movies and Shows folders — no Jellyfin needed — or connect to your Jellyfin server. Switch between them at any time.">
         <div className="conn-block">
           <div className="conn-mode">
             <Segmented size="sm" value={mode} onChange={m => { setMode(m); if (m !== 'direct') save(m) }} options={[
-              ...(c.bundled ? [{ value: 'bundled' as const, label: 'Included', title: 'Your own account on the Jellyfin that comes with Pocket Watch' }] : []),
-              { value: 'core', label: 'Pocket Core', title: c.core ? 'The Jellyfin login Pocket Core holds for you' : 'Needs Pocket Core', disabled: !c.core_configured },
-              { value: 'direct', label: c.bundled ? 'Another Jellyfin' : 'My account' }, { value: 'off', label: 'Off' }]} />
+              ...(c.native ? [{ value: 'native' as const, label: 'Pocket library', title: 'Pocket Watch’s built-in engine over your Movies & Shows folders (no Jellyfin needed)' }] : []),
+              ...(c.bundled ? [{ value: 'bundled' as const, label: 'Included Jellyfin', title: 'Your own account on the Jellyfin container' }] : []),
+              ...(c.core_configured ? [{ value: 'core' as const, label: 'Pocket Core', title: c.core ? 'The Jellyfin login Pocket Core holds for you' : 'Needs Pocket Core' }] : []),
+              { value: 'direct', label: c.native || c.bundled ? 'Jellyfin' : 'My account' },
+              { value: 'off', label: 'Off' }]} />
           </div>
-          {!c.core_configured && !c.bundled && <CoreHint />}
+          {!c.core_configured && !c.bundled && !c.native && <CoreHint />}
           <div className={`conn-status ${mode === 'off' ? '' : c.connected ? 'ok' : 'bad'}`}><span className="dot" />
-            {c.connected ? <>Signed in as <b>{c.account}</b>{c.admin ? ' (administrator)' : ''} on {c.server_name || 'Jellyfin'} {c.server_version}{c.via === 'core' ? ' — the login Pocket Core keeps for you (Pocket Core → Settings → My logins)' : c.via === 'key' ? ' — with the API key this box was set up with' : c.via === 'bundled' ? ' — the Jellyfin that comes with Pocket Watch, with an account of your own' : ''}.</> : c.message}
+            {c.connected ? (
+              c.via === 'native'
+                ? <>Using <b>Pocket Watch’s built-in library</b> — no Jellyfin needed. Watch marks, resume points and favourites stay yours.{c.hwaccel ? <> · {c.hwaccel.detail}.</> : null}</>
+                : <>Signed in as <b>{c.account}</b>{c.admin ? ' (administrator)' : ''} on {c.server_name || 'Jellyfin'} {c.server_version}{c.via === 'core' ? ' — the login Pocket Core keeps for you (Pocket Core → Settings → My logins)' : c.via === 'key' ? ' — with the API key this box was set up with' : c.via === 'bundled' ? ' — the Jellyfin that comes with Pocket Watch, with an account of your own' : ''}.</>
+            ) : c.message}
           </div>
+          {mode === 'native' && (
+            <div className="stack">
+              <p className="muted small">TV &amp; mobile Jellyfin apps (Wholphin, Infuse, Swiftfin, Pocket Homelab) can connect to <code>{base}/jellyfin</code> using your Pocket Watch login or an API token.</p>
+              <div className="row wrap">
+                {isAdmin && <button type="button" className="btn sm" onClick={() => api.post(`${V1}/connection/scan`).then(() => toast('Scanning media folders…')).catch(e => toast(errMsg(e), 'err'))}><Icon name="refresh" size={14} />Scan folders now</button>}
+                <button type="button" className="btn sm ghost" onClick={() => setMigrateOpen(true)}><Icon name="server" size={14} />Import from Jellyfin…</button>
+              </div>
+              {c.native_scan && <p className="muted small">{c.native_scan.scanning ? 'Scanning now…' : c.native_scan.last_scan ? `Last scan ${fmtDateTime(c.native_scan.last_scan)}.` : 'Waiting for first scan.'}{c.native_scan.error ? <span className="danger-text"> {c.native_scan.error}</span> : null}</p>}
+            </div>
+          )}
           {mode === 'bundled' && c.bundled_admin && (
             <div className="stack">
               <p className="muted small">Films go in <code>media/movies</code> and shows in <code>media/shows</code>, next to Pocket Watch's <code>docker-compose.yml</code> (or the folders set as <code>MOVIES_DIR</code> and <code>SHOWS_DIR</code>). Jellyfin looks for new files every 15 minutes.</p>
@@ -209,10 +229,20 @@ function JellyfinAccount() {
               )}
             </div>
           )}
-          {c.connected && c.public_url && <div className="row"><a className="btn sm" href={c.public_url} target="_blank" rel="noreferrer"><Icon name="external" size={13} />Open Jellyfin</a></div>}
+          {c.connected && c.public_url && c.via !== 'native' && <div className="row"><a className="btn sm" href={c.public_url} target="_blank" rel="noreferrer"><Icon name="external" size={13} />Open Jellyfin</a></div>}
         </div>
       </Section>
-      {c.connected && (
+      {c.connected && c.via !== 'native' && c.native && (
+        <Section title="Move from Jellyfin to Pocket library" icon="server"
+          sub="Ready to replace Jellyfin? Copy your watched marks, resume points and favourites into Pocket Watch’s built-in library and switch over in one click. Jellyfin is never modified and you can switch back anytime.">
+          <div className="row wrap">
+            <button type="button" className="btn primary" onClick={() => setMigrateOpen(true)}><Icon name="server" size={15} />Move to Pocket library…</button>
+          </div>
+        </Section>
+      )}
+      {c.connected && c.via === 'native' && isAdmin && <NativeEngineSettings hw={c.hwaccel} onSaved={load} />}
+      {c.connected && c.via === 'native' && <MediaSourcesSection isAdmin={isAdmin} onChanged={load} />}
+      {c.connected && c.via !== 'native' && (
         <Section title="Your history from Jellyfin" icon="history" sub="What you watch in other Jellyfin apps is read every few minutes; the first time, everything you had already finished.">
           <p className="muted small">{s.synced_at ? `Last read ${fmtDateTime(s.synced_at)}.` : 'Not read yet.'}{s.error ? <span className="danger-text"> {s.error}</span> : null}{c.syncing ? ' Reading now…' : ''}</p>
           <div className="row wrap mt-s">
@@ -221,7 +251,129 @@ function JellyfinAccount() {
           </div>
         </Section>
       )}
+      {migrateOpen && <MigrateJellyfinModal onClose={() => setMigrateOpen(false)} onDone={load} />}
     </div>
+  )
+}
+
+function NativeEngineSettings({ hw, onSaved }: { hw?: Connection['hwaccel']; onSaved: () => void }) {
+  const { f, setF, save: saveRaw, busy } = useSettingsForm()
+  if (!f) return null
+  const save = async () => { await saveRaw(); onSaved() }
+  return (
+    <Section title="Transcoding & metadata" icon="sliders" sub="Applies to Pocket Watch’s built-in library for everyone on this box.">
+      <div className="stack">
+        <SettingRow title="Hardware acceleration" help={hw ? `${hw.detail}${hw.has_tonemap ? ' · HDR tone-mapping supported' : ''}` : 'Uses Intel VAAPI / QSV, NVIDIA NVENC, or Apple VideoToolbox when available.'}>
+          <Select ariaLabel="Hardware acceleration" value={f.hwaccel || 'auto'} onChange={v => setF({ ...f, hwaccel: v })} options={[
+            { value: 'auto', label: 'Automatic' },
+            { value: 'vaapi', label: 'VAAPI (Intel / AMD)' },
+            { value: 'qsv', label: 'Intel Quick Sync (QSV)' },
+            { value: 'nvenc', label: 'NVIDIA NVENC' },
+            { value: 'videotoolbox', label: 'Apple VideoToolbox' },
+            { value: 'none', label: 'Software only (CPU)' },
+          ]} />
+        </SettingRow>
+        <Field label="TMDB API key (optional)" help="Fetches posters, backdrops, cast and descriptions for films and shows that don’t already have .nfo files or local artwork.">
+          <input value={f.tmdb_api_key || ''} onChange={e => setF({ ...f, tmdb_api_key: e.target.value })} autoComplete="off" placeholder="Optional TMDB v3 key or v4 token" />
+        </Field>
+        <div className="row">
+          <button type="button" className="btn primary sm" onClick={save} disabled={busy}>Save engine settings</button>
+        </div>
+      </div>
+    </Section>
+  )
+}
+
+function MediaSourcesSection({ isAdmin, onChanged }: { isAdmin: boolean; onChanged: () => void }) {
+  const { toast } = useToast()
+  const [data, setData] = useState<NativeSourcesResponse | null>(null)
+  const [name, setName] = useState('')
+  const [kind, setKind] = useState<'movie' | 'series'>('movie')
+  const [path, setPath] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [removing, setRemoving] = useState<NativeSource | null>(null)
+
+  const load = () => api.get<NativeSourcesResponse>(`${V1}/sources`).then(setData).catch(() => {})
+  useEffect(() => { load() }, [])
+
+  const add = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!path.trim() || busy) return
+    setBusy(true)
+    try {
+      await api.post<NativeSource>(`${V1}/sources`, { name: name.trim(), kind, path: path.trim() })
+      setName(''); setPath('')
+      toast('Folder added — scanning')
+      load(); onChanged()
+    } catch (e2) { toast(errMsg(e2), 'err') } finally { setBusy(false) }
+  }
+
+  const toggle = async (src: NativeSource, enabled: boolean) => {
+    try {
+      await api.put(`${V1}/sources/${src.id}`, { enabled })
+      toast(enabled ? `Enabled “${src.name}”` : `Disabled “${src.name}”`)
+      load(); onChanged()
+    } catch (e2) { toast(errMsg(e2), 'err') }
+  }
+
+  const remove = async (src: NativeSource) => {
+    try {
+      await api.del(`${V1}/sources/${src.id}`)
+      setRemoving(null)
+      toast(`Removed “${src.name}”`)
+      load(); onChanged()
+    } catch (e2) { toast(errMsg(e2), 'err') }
+  }
+
+  if (!data) return null
+  return (
+    <Section title="Media folders" icon="folder" sub="Read-in-place folders scanned into Pocket Watch’s built-in library. Files are never moved or renamed.">
+      <div className="stack">
+        {data.movies.path && (
+          <div className="set-person">
+            <div className="grow">
+              <div className="set-person-name">Movies <span className="badge">main</span></div>
+              <div className="muted small mono">{data.movies.path} · {data.movies.count} films</div>
+            </div>
+          </div>
+        )}
+        {data.shows.path && (
+          <div className="set-person">
+            <div className="grow">
+              <div className="set-person-name">Shows <span className="badge">main</span></div>
+              <div className="muted small mono">{data.shows.path} · {data.shows.count} shows ({data.shows.episodes} episodes)</div>
+            </div>
+          </div>
+        )}
+        {data.sources.map(src => (
+          <div key={src.id} className="set-person">
+            <div className="grow">
+              <div className="set-person-name">{src.name} <span className="badge">{src.kind === 'series' ? 'shows' : 'films'}</span></div>
+              <div className="muted small mono">{src.path} · {src.item_count} items{src.last_error ? <span className="danger-text"> · {src.last_error}</span> : null}</div>
+            </div>
+            {isAdmin && (
+              <div className="row">
+                <Switch checked={src.enabled} onChange={v => toggle(src, v)} label={`Enable ${src.name}`} />
+                <button type="button" className="btn ghost sm danger-text" onClick={() => setRemoving(src)}>Remove</button>
+              </div>
+            )}
+          </div>
+        ))}
+        {isAdmin && (
+          <form onSubmit={add} className="stack">
+            <div className="two-col">
+              <Field label="Extra folder path" help="Container path, e.g. /media/anime"><input value={path} onChange={e => setPath(e.target.value)} placeholder="/media/anime" /></Field>
+              <Field label="Name (optional)"><input value={name} onChange={e => setName(e.target.value)} placeholder="Anime" /></Field>
+            </div>
+            <div className="row wrap">
+              <Segmented size="sm" value={kind} onChange={setKind} options={[{ value: 'movie', label: 'Films' }, { value: 'series', label: 'Shows' }]} />
+              <button className="btn sm primary" disabled={busy || !path.trim()}><Icon name="plus" size={14} />Add folder</button>
+            </div>
+          </form>
+        )}
+      </div>
+      {removing && <Confirm confirmLabel="Remove" title={`Remove “${removing.name}”?`} message="Its entries are removed from Pocket Watch’s index. Your files on disk are never touched." onCancel={() => setRemoving(null)} onConfirm={() => remove(removing)} />}
+    </Section>
   )
 }
 

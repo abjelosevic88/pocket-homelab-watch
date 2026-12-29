@@ -54,6 +54,8 @@ func (s *Server) publicSettings(ctx context.Context, u *store.User, st store.Set
 		out["subtitles_mode_effective"] = s.subsMode(st)
 		out["cleanup_manual_days"] = st.CleanupManualDays
 		out["seerr_mode"], out["sonarr_mode"], out["radarr_mode"] = st.SeerrMode, st.SonarrMode, st.RadarrMode
+		out["tmdb_api_key"] = mask(st.TMDBAPIKey)
+		out["hwaccel"] = firstNonEmpty(st.HWAccel, "auto")
 	}
 	return out
 }
@@ -162,9 +164,14 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		oneOf("radarr_mode", &cur.RadarrMode, in.RadarrMode, "", "core", "direct", "off")
 		url("subtitles_api_url", &cur.SubtitlesAPIURL, in.SubtitlesAPIURL)
 		secret("subtitles_token", &cur.SubtitlesToken, in.SubtitlesToken)
+		secret("tmdb_api_key", &cur.TMDBAPIKey, in.TMDBAPIKey)
+		oneOf("hwaccel", &cur.HWAccel, in.HWAccel, "auto", "vaapi", "qsv", "nvenc", "videotoolbox", "none")
 		boxChanged = before != cur
 		if boxChanged {
 			forgetBoxServices()
+			if s.native != nil && before.HWAccel != cur.HWAccel {
+				s.native.RefreshHW(cur.HWAccel)
+			}
 		}
 	}
 	if keys["ai_provider"] {

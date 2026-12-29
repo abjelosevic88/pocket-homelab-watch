@@ -780,6 +780,27 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if jc.native {
+		if m := reGWVideoStream.FindStringSubmatch(path); m != nil {
+			if err := s.native.ServeDirectStream(w, r, m[1]); err != nil {
+				http.NotFound(w, r)
+			}
+			return
+		}
+		if m := reGWVideoHLS.FindStringSubmatch(path); m != nil {
+			s.native.ServeHLS(w, r, m[2], m[3])
+			return
+		}
+		if m := reGWVideoSubs.FindStringSubmatch(path); m != nil {
+			idx, _ := strconv.Atoi(m[3])
+			if err := s.native.ServeSubtitle(w, r, m[1], idx, m[4]); err != nil {
+				http.NotFound(w, r)
+			}
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
 	q := r.URL.Query()
 	for k := range q {
 		if l := strings.ToLower(k); l == "api_key" || l == "apikey" {
@@ -792,7 +813,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 			hdr.Set(h, v)
 		}
 	}
-	res, err := jc.c.Raw(r.Context(), r.Method, path, q.Encode(), hdr)
+	res, err := jc.jf.Raw(r.Context(), r.Method, path, q.Encode(), hdr)
 	if err != nil {
 		if r.Context().Err() == nil {
 			http.Error(w, "jellyfin unreachable", http.StatusBadGateway)
