@@ -129,7 +129,8 @@ func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, pat
 		if m := reGWItemsID.FindStringSubmatch(path); m != nil && strings.EqualFold(m[2], "Images") {
 			id := normUUID(m[1])
 			if strings.EqualFold(m[3], "Chapter") {
-				idx, err := strconv.Atoi(m[4])
+				idxStr := firstNonEmpty(m[4], queryParamCI(r.URL.Query(), "imageIndex"))
+				idx, err := strconv.Atoi(idxStr)
 				if err != nil || !s.native.ServeChapterImage(w, r, id, idx) {
 					http.NotFound(w, r)
 				}
@@ -761,7 +762,8 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 			}
 		case "images":
 			if strings.EqualFold(subType, "Chapter") {
-				idx, err := strconv.Atoi(m[4])
+				idxStr := firstNonEmpty(m[4], queryParamCI(r.URL.Query(), "imageIndex"))
+				idx, err := strconv.Atoi(idxStr)
 				if err != nil || !s.native.ServeChapterImage(w, r, id, idx) {
 					http.NotFound(w, r)
 				}
@@ -1029,6 +1031,15 @@ func (s *Server) writeNativeViews(w http.ResponseWriter, r *http.Request, uid in
 		items = append(items, jellyfin.Item{ID: nativePlaylistsViewID, Name: "Playlists", SortName: "Playlists", Type: "CollectionFolder", MediaType: "Unknown", CollectionType: "playlists", IsFolder: true})
 	}
 	writeJSON(w, http.StatusOK, jellyfin.Items{Items: items, TotalRecordCount: len(items), StartIndex: 0})
+}
+
+func queryParamCI(q url.Values, key string) string {
+	for k, vs := range q {
+		if strings.EqualFold(k, key) && len(vs) > 0 {
+			return vs[0]
+		}
+	}
+	return ""
 }
 
 func (s *Server) serveNativeImagePublic(w http.ResponseWriter, r *http.Request, id, imgType string) bool {

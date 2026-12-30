@@ -1076,7 +1076,7 @@ func (b *nativeBackend) toJFItem(
 					jf.Chapters[i].ImageDateModified = chDate
 				}
 				if jf.Chapters[i].ImageTag == "" {
-					jf.Chapters[i].ImageTag = "ch1"
+					jf.Chapters[i].ImageTag = "ch2"
 				}
 			}
 		}
