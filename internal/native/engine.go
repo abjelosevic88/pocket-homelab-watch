@@ -240,6 +240,22 @@ func (e *Engine) Analyze(ctx context.Context) {
 		}
 	}
 
+	// 1b. Pre-warm chapter thumbnails across all movies first (instant from Trickplay tiles,
+	// or fast keyframe seeks for 4K movies awaiting Trickplay) so Wholphin movie pages never stall.
+	e.analyzeMu.Lock()
+	e.analyzeMsg = "Pre-warming movie chapter thumbnails…"
+	e.analyzeMu.Unlock()
+	for _, it := range playables {
+		if ctx.Err() != nil {
+			return
+		}
+		if it.Type == "Movie" {
+			e.PrewarmItemChapters(ctx, it)
+		} else if e.HasTrickplay(it.ID, it.ModTime) {
+			e.PrewarmChaptersFromTrickplay(it.ID, it.ChaptersJSON, it.RunTimeTicks)
+		}
+	}
+
 	// 2. Audio-fingerprint intro detection per TV season.
 	introsFound := 0
 	for _, eps := range bySeason {

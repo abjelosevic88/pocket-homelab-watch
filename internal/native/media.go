@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/abjelosevic88/pocket-homelab-watch/internal/jellyfin"
+	"github.com/abjelosevic88/pocket-homelab-watch/internal/store"
 )
 
 // normUUID strips dashes from 36-char Jellyfin UUIDs so both hyphenated and 32-hex IDs match.
@@ -460,13 +461,13 @@ func (e *Engine) extractChapterFromTrickplay(itemID string, startSec int64, dst 
 
 // PrewarmChaptersFromTrickplay slices every chapter thumbnail for an item whose Trickplay
 // sprite sheets already exist, so Wholphin loads all chapters in ~1 ms with zero FFmpeg delay.
-func (e *Engine) PrewarmChaptersFromTrickplay(itemID, chaptersJSON string, runtimeTicks int64) {
+func (e *Engine) PrewarmChaptersFromTrickplay(itemID, chaptersJSON string, runtimeTicks int64) bool {
 	if e.artDir == "" || chaptersJSON == "" || chaptersJSON == "[]" {
-		return
+		return false
 	}
 	var chs []jellyfin.Chapter
 	if json.Unmarshal([]byte(chaptersJSON), &chs) != nil || len(chs) == 0 {
-		return
+		return false
 	}
 	chapDir := filepath.Join(e.artDir, "chapters")
 	for i := range chs {
@@ -475,9 +476,68 @@ func (e *Engine) PrewarmChaptersFromTrickplay(itemID, chaptersJSON string, runti
 			continue
 		}
 		if !e.extractChapterFromTrickplay(itemID, chapterStartSec(chs, i, runtimeTicks), dst) {
-			return // no trickplay for this item yet
+			return false // no trickplay for this item yet
 		}
 	}
+	return true
+}
+
+// PrewarmItemChapters ensures every chapter thumbnail for a movie/episode is cached on disk,
+// using fast Trickplay slicing when available and falling back to fast keyframe FFmpeg seeks.
+func (e *Engine) PrewarmItemChapters(ctx context.Context, it store.NativeItem) int {
+	if e.artDir == "" || it.Path == "" || it.ChaptersJSON == "" || it.ChaptersJSON == "[]" {
+		return 0
+	}
+	if e.PrewarmChaptersFromTrickplay(it.ID, it.ChaptersJSON, it.RunTimeTicks) {
+		return 0
+	}
+	if e.ffmpegBin == "" {
+		return 0
+	}
+	var chs []jellyfin.Chapter
+	if json.Unmarshal([]byte(it.ChaptersJSON), &chs) != nil || len(chs) == 0 {
+		return 0
+	}
+	chapDir := filepath.Join(e.artDir, "chapters")
+	_ = os.MkdirAll(chapDir, 0o755)
+	done := 0
+	for i := range chs {
+		if ctx.Err() != nil {
+			return done
+		}
+		dst := filepath.Join(chapDir, fmt.Sprintf("%s_%d.jpg", it.ID, i))
+		if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 {
+			continue
+		}
+		startSec := chapterStartSec(chs, i, it.RunTimeTicks)
+		tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		tmp := dst + ".tmp.jpg"
+		cmd := exec.CommandContext(tctx, e.ffmpegBin,
+			"-hide_banner", "-loglevel", "error",
+			"-threads", "2",
+			"-noaccurate_seek",
+			"-skip_frame", "nokey",
+			"-ss", strconv.FormatInt(startSec, 10),
+			"-i", it.Path,
+			"-an", "-sn", "-dn",
+			"-vframes", "1",
+			"-vf", "scale=640:360:force_original_aspect_ratio=increase,crop=640:360,setsar=1",
+			"-q:v", "4",
+			"-y", tmp,
+		)
+		err := cmd.Run()
+		cancel()
+		if err != nil {
+			_ = os.Remove(tmp)
+			continue
+		}
+		if os.Rename(tmp, dst) == nil {
+			done++
+		} else {
+			_ = os.Remove(tmp)
+		}
+	}
+	return done
 }
 
 func (e *Engine) ensureEpisodeThumb(ctx context.Context, itemID, videoPath string, runtimeTicks int64) string {

@@ -118,7 +118,8 @@ func (e *Engine) GenerateTrickplay(ctx context.Context, it store.NativeItem) err
 		thumbCount = 1
 	}
 
-	tctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	// Allow up to 15 minutes for long 3-4h 4K UHD Blu-ray remuxes (e.g. LOTR Extended, Rogue One).
+	tctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 
 	// Keyframe-only decode (-skip_frame nokey) is 10-30x faster than full decode.
