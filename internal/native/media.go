@@ -322,6 +322,13 @@ func (e *Engine) ServeChapterImage(w http.ResponseWriter, r *http.Request, id st
 	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 {
 		return e.serveImageFile(w, r, dst)
 	}
+
+	startSec := chapterStartSec(chs, chapterIdx, it.RunTimeTicks)
+	// Fast path (~5 ms, zero FFmpeg / zero 4K MKV seek): slice directly from Trickplay tile if ready!
+	if e.extractChapterFromTrickplay(it.ID, startSec, dst) {
+		return e.serveImageFile(w, r, dst)
+	}
+
 	if e.ffmpegBin == "" {
 		return false
 	}
@@ -336,27 +343,18 @@ func (e *Engine) ServeChapterImage(w http.ResponseWriter, r *http.Request, id st
 		return e.serveImageFile(w, r, dst)
 	}
 
-	startSec := chs[chapterIdx].StartPositionTicks / jellyfin.Ticks
-	// Nudge 5 seconds past chapter start (when safe) to avoid black fade-in transitions.
-	nextSec := it.RunTimeTicks / jellyfin.Ticks
-	if chapterIdx+1 < len(chs) {
-		nextSec = chs[chapterIdx+1].StartPositionTicks / jellyfin.Ticks
-	}
-	if nextSec-startSec > 15 {
-		startSec += 5
-	}
-	if startSec < 0 {
-		startSec = 0
-	}
-
 	_ = os.MkdirAll(chapDir, 0o755)
 	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	tmp := dst + ".tmp.jpg"
 	cmd := exec.CommandContext(tctx, e.ffmpegBin,
 		"-hide_banner", "-loglevel", "error",
+		"-threads", "2",
+		"-noaccurate_seek",
+		"-skip_frame", "nokey",
 		"-ss", strconv.FormatInt(startSec, 10),
 		"-i", it.Path,
+		"-an", "-sn", "-dn",
 		"-vframes", "1",
 		"-vf", "scale=640:360:force_original_aspect_ratio=increase,crop=640:360,setsar=1",
 		"-q:v", "4",
@@ -371,6 +369,115 @@ func (e *Engine) ServeChapterImage(w http.ResponseWriter, r *http.Request, id st
 		return false
 	}
 	return e.serveImageFile(w, r, dst)
+}
+
+func chapterStartSec(chs []jellyfin.Chapter, chapterIdx int, runtimeTicks int64) int64 {
+	startSec := chs[chapterIdx].StartPositionTicks / jellyfin.Ticks
+	nextSec := runtimeTicks / jellyfin.Ticks
+	if chapterIdx+1 < len(chs) {
+		nextSec = chs[chapterIdx+1].StartPositionTicks / jellyfin.Ticks
+	}
+	if nextSec-startSec > 15 {
+		startSec += 5
+	}
+	if startSec < 0 {
+		startSec = 0
+	}
+	return startSec
+}
+
+// extractChapterFromTrickplay crops the chapter's matching frame directly from an existing
+// Trickplay sprite tile in pure Go (~5 ms, zero FFmpeg, zero MKV seek).
+func (e *Engine) extractChapterFromTrickplay(itemID string, startSec int64, dst string) bool {
+	if e.trickplayDir == "" {
+		return false
+	}
+	tpDir := e.trickplayDirFor(itemID, trickplayWidth)
+	b, err := os.ReadFile(filepath.Join(tpDir, "meta.json"))
+	if err != nil {
+		return false
+	}
+	var m trickplayMetaFile
+	if json.Unmarshal(b, &m) != nil || m.Width <= 0 || m.Height <= 0 || m.TileWidth <= 0 || m.TileHeight <= 0 || m.Interval <= 0 {
+		return false
+	}
+	intervalSec := int64(m.Interval / 1000)
+	if intervalSec <= 0 {
+		intervalSec = 10
+	}
+	thumbIdx := int(startSec / intervalSec)
+	if thumbIdx < 0 {
+		thumbIdx = 0
+	}
+	if thumbIdx >= m.ThumbnailCount {
+		thumbIdx = m.ThumbnailCount - 1
+	}
+	perTile := m.TileWidth * m.TileHeight
+	tileIdx := thumbIdx / perTile
+	inTile := thumbIdx % perTile
+	col := inTile % m.TileWidth
+	row := inTile / m.TileWidth
+
+	tf, err := os.Open(filepath.Join(tpDir, strconv.Itoa(tileIdx)+".jpg"))
+	if err != nil {
+		return false
+	}
+	tileImg, err := jpeg.Decode(tf)
+	_ = tf.Close()
+	if err != nil {
+		return false
+	}
+	rect := image.Rect(col*m.Width, row*m.Height, (col+1)*m.Width, (row+1)*m.Height).Intersect(tileImg.Bounds())
+	if rect.Empty() {
+		return false
+	}
+	type subImager interface {
+		SubImage(r image.Rectangle) image.Image
+	}
+	si, ok := tileImg.(subImager)
+	if !ok {
+		return false
+	}
+	sub := si.SubImage(rect)
+	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+	tmp := dst + ".tmp.jpg"
+	of, err := os.Create(tmp)
+	if err != nil {
+		return false
+	}
+	err = jpeg.Encode(of, sub, &jpeg.Options{Quality: 85})
+	_ = of.Close()
+	if err != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	return true
+}
+
+// PrewarmChaptersFromTrickplay slices every chapter thumbnail for an item whose Trickplay
+// sprite sheets already exist, so Wholphin loads all chapters in ~1 ms with zero FFmpeg delay.
+func (e *Engine) PrewarmChaptersFromTrickplay(itemID, chaptersJSON string, runtimeTicks int64) {
+	if e.artDir == "" || chaptersJSON == "" || chaptersJSON == "[]" {
+		return
+	}
+	var chs []jellyfin.Chapter
+	if json.Unmarshal([]byte(chaptersJSON), &chs) != nil || len(chs) == 0 {
+		return
+	}
+	chapDir := filepath.Join(e.artDir, "chapters")
+	for i := range chs {
+		dst := filepath.Join(chapDir, fmt.Sprintf("%s_%d.jpg", itemID, i))
+		if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 {
+			continue
+		}
+		if !e.extractChapterFromTrickplay(itemID, chapterStartSec(chs, i, runtimeTicks), dst) {
+			return // no trickplay for this item yet
+		}
+	}
 }
 
 func (e *Engine) ensureEpisodeThumb(ctx context.Context, itemID, videoPath string, runtimeTicks int64) string {

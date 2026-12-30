@@ -126,6 +126,7 @@ func (e *Engine) GenerateTrickplay(ctx context.Context, it store.NativeItem) err
 		trickplayIntervalMS/1000, trickplayWidth, h, trickplayWidth, h, trickplayTileWidth, trickplayTileHeight)
 	cmd := exec.CommandContext(tctx, e.ffmpegBin,
 		"-hide_banner", "-loglevel", "error",
+		"-threads", "2",
 		"-skip_frame", "nokey",
 		"-i", it.Path,
 		"-an", "-sn", "-dn",

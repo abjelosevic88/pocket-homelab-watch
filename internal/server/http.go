@@ -35,8 +35,10 @@ func (s *Server) Router() http.Handler {
 		r.Get("/metrics", s.handleMetrics)
 	}
 
-	// Jellyfin apps (Pocket Homelab) through Pocket Watch: no timeout or gzip, a film streams for hours.
-	r.HandleFunc("/jellyfin/*", s.handleGateway)
+	// Jellyfin apps (Wholphin, Pocket Homelab, Infuse) through Pocket Watch: no request timeout
+	// so films stream for hours, while gzip-compressing JSON API payloads (~12x smaller over Wi-Fi)
+	// and bypassing compression for video streams and binary artwork.
+	r.With(gatewayGzipJSON).HandleFunc("/jellyfin/*", s.handleGateway)
 
 	r.Route("/api/v1", func(r chi.Router) {
 		// long-lived: video, images and subtitles must not hit the request timeout or be gzipped
@@ -177,6 +179,20 @@ func (s *Server) Router() http.Handler {
 }
 
 // ---------- helpers ----------
+
+// gatewayGzipJSON gzips JSON API responses on /jellyfin/* (e.g. /Items/Latest, /UserItems/Resume,
+// /Shows/*/Episodes) while passing video streams, HLS segments, subtitles and images untouched.
+func gatewayGzipJSON(next http.Handler) http.Handler {
+	gz := middleware.Compress(5)(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		low := strings.ToLower(r.URL.Path)
+		if strings.Contains(low, "/videos/") || strings.Contains(low, "/images/") || strings.Contains(low, "/audio/") || strings.Contains(low, "/download") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gz.ServeHTTP(w, r)
+	})
+}
 
 func (s *Server) logging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

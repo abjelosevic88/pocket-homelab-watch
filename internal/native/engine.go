@@ -278,12 +278,19 @@ func (e *Engine) Analyze(ctx context.Context) {
 			return
 		}
 		if e.HasTrickplay(it.ID, it.ModTime) {
+			e.PrewarmChaptersFromTrickplay(it.ID, it.ChaptersJSON, it.RunTimeTicks)
 			continue
 		}
 		if err := e.GenerateTrickplay(ctx, it); err != nil {
 			e.log.Debug("trickplay generation skipped", "item", it.Name, "err", err)
 		} else {
 			gen++
+			e.PrewarmChaptersFromTrickplay(it.ID, it.ChaptersJSON, it.RunTimeTicks)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(150 * time.Millisecond):
 		}
 	}
 	if gen > 0 {
