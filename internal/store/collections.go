@@ -76,6 +76,20 @@ func (s *Store) HasNativeSegment(ctx context.Context, itemID, segType string) bo
 	return n > 0
 }
 
+func (s *Store) GetNativeSegment(ctx context.Context, itemID, segType string) (*NativeSegment, bool) {
+	var seg NativeSegment
+	err := s.DB.QueryRowContext(ctx, `SELECT item_id, type, start_ticks, end_ticks, source FROM native_segments WHERE item_id = ? AND type = ?`, itemID, segType).
+		Scan(&seg.ItemID, &seg.Type, &seg.StartTicks, &seg.EndTicks, &seg.Source)
+	if err != nil {
+		return nil, false
+	}
+	return &seg, true
+}
+
+func (s *Store) DeleteNativeSegment(ctx context.Context, itemID, segType string) {
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM native_segments WHERE item_id = ? AND type = ?`, itemID, segType)
+}
+
 func (s *Store) NativeSegmentStats(ctx context.Context) (intros, outros int) {
 	_ = s.DB.QueryRowContext(ctx, `SELECT
 		COALESCE(SUM(CASE WHEN type = 'Intro' THEN 1 ELSE 0 END), 0),

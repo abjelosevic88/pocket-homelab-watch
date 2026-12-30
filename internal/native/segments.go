@@ -20,10 +20,13 @@ import (
 // ---- Automatic Intro & Credits Detection ----
 //
 // 1. Chapters: MKV chapters named Intro / Opening / Recap / Credits / Outro are saved immediately.
-// 2. Audio-fingerprint intro detection: for TV seasons with >= 2 episodes, extracts the first
-//    8 minutes of mono 8 kHz audio via FFmpeg, computes compact 6-band spectral energy frames
-//    (4 frames/sec), and cross-correlates episode pairs to find the shared opening theme
-//    (15s–150s contiguous high-similarity match).
+// 2. Audio-fingerprint intro detection (v2): extracts the first 8 minutes of mono 8 kHz audio
+//    via FFmpeg, computes zero-mean normalized 10-band spectral energy frames (4 frames/sec),
+//    and either:
+//      a) slides an exact chapter-marked intro template from a sibling episode in the same
+//         season across episodes lacking chapters (highest accuracy), or
+//      b) cross-correlates episode pairs using Pearson correlation across 10 bands to find
+//         the shared opening theme (15s–150s contiguous high-correlation match).
 // 3. End-credits fallback: checks black-frame transitions in the last 4 minutes via FFmpeg
 //    blackdetect when no chapter Outro exists.
 
@@ -34,13 +37,14 @@ const (
 	fpMaxSec     = 480 // analyze first 8 minutes for TV intros
 	fpMinIntroS  = 15
 	fpMaxIntroS  = 150
+	fpNumBands   = 10
 )
 
-// Six logarithmically spaced center frequencies (Hz) spanning speech & theme music fundamentals.
-var fpBands = [6]float64{180, 340, 620, 1100, 1950, 3200}
+// Ten logarithmically spaced center frequencies (Hz) spanning bass, speech & theme music.
+var fpBands = [fpNumBands]float64{120, 210, 340, 520, 780, 1150, 1650, 2250, 2950, 3600}
 
 type audioFP struct {
-	frames [][6]float32
+	frames [][fpNumBands]float32
 }
 
 // SaveChapterSegments extracts Intro/Recap/Outro segments from an item's chapters and stores them.
@@ -83,27 +87,102 @@ func (e *Engine) SaveChapterSegments(ctx context.Context, it *store.NativeItem) 
 }
 
 // DetectSeasonIntros fingerprints episodes in one season and persists shared intro spans.
+// Upgrades any legacy v1 ("audio") rows to v2 ("audio2") using chapter templates when present.
 func (e *Engine) DetectSeasonIntros(ctx context.Context, eps []store.NativeItem) int {
 	if e.ffmpegBin == "" || len(eps) < 2 {
 		return 0
 	}
-	// Skip season if every episode already has an Intro segment.
-	needAny := false
-	for _, ep := range eps {
-		if !e.store.HasNativeSegment(ctx, ep.ID, "Intro") {
-			needAny = true
-			break
+	// Check if any episode needs an intro (missing or legacy v1 "audio" source).
+	needIdx := map[int]bool{}
+	chapterTemplates := map[int]store.NativeSegment{}
+	for i, ep := range eps {
+		if seg, ok := e.store.GetNativeSegment(ctx, ep.ID, "Intro"); ok {
+			if seg.Source == "chapter" {
+				dur := (seg.EndTicks - seg.StartTicks) / jellyfin.Ticks
+				if dur >= fpMinIntroS && dur <= fpMaxIntroS && seg.EndTicks/jellyfin.Ticks <= fpMaxSec {
+					chapterTemplates[i] = *seg
+				}
+				continue
+			}
+			if seg.Source == "audio2" || seg.Source == "manual" {
+				continue
+			}
 		}
+		needIdx[i] = true
 	}
-	if !needAny {
+	if len(needIdx) == 0 {
 		return 0
 	}
 
-	// Extract fingerprints for all episodes in this season (up to 30 episodes per season).
 	if len(eps) > 30 {
 		eps = eps[:30]
 	}
+
+	// If chapter-marked intros exist in this season, fingerprint up to 2 template episodes
+	// plus only the episodes that need detection (much faster and far more accurate!).
 	fps := make([]*audioFP, len(eps))
+	if len(chapterTemplates) > 0 {
+		tmplIdxs := make([]int, 0, 2)
+		for idx := range chapterTemplates {
+			if idx >= len(eps) || eps[idx].Path == "" {
+				continue
+			}
+			fp, err := e.extractAudioFP(ctx, eps[idx].Path)
+			if err == nil && len(fp.frames) >= fpMinIntroS*fpFrameRate {
+				fps[idx] = fp
+				tmplIdxs = append(tmplIdxs, idx)
+				if len(tmplIdxs) >= 2 {
+					break
+				}
+			}
+		}
+		if len(tmplIdxs) > 0 {
+			detected := 0
+			for i, ep := range eps {
+				if ctx.Err() != nil {
+					break
+				}
+				if !needIdx[i] || ep.Path == "" {
+					continue
+				}
+				fp, err := e.extractAudioFP(ctx, ep.Path)
+				if err != nil || len(fp.frames) < fpMinIntroS*fpFrameRate {
+					continue
+				}
+				bestStart, bestEnd, bestScore := 0, 0, 0.0
+				for _, tidx := range tmplIdxs {
+					seg := chapterTemplates[tidx]
+					tStart := int(seg.StartTicks * fpFrameRate / jellyfin.Ticks)
+					tEnd := int(seg.EndTicks * fpFrameRate / jellyfin.Ticks)
+					if tStart < 0 || tEnd > len(fps[tidx].frames) || tEnd-tStart < fpMinIntroS*fpFrameRate {
+						continue
+					}
+					st, en, sc := matchIntroTemplate(fp, fps[tidx].frames[tStart:tEnd])
+					if sc > bestScore {
+						bestStart, bestEnd, bestScore = st, en, sc
+					}
+				}
+				if bestEnd > bestStart && bestScore >= 0.45 {
+					startTicks := int64(bestStart) * jellyfin.Ticks / fpFrameRate
+					endTicks := int64(bestEnd) * jellyfin.Ticks / fpFrameRate
+					if err := e.store.SaveNativeSegment(ctx, store.NativeSegment{
+						ItemID:     ep.ID,
+						Type:       "Intro",
+						StartTicks: startTicks,
+						EndTicks:   endTicks,
+						Source:     "audio2",
+					}); err == nil {
+						detected++
+					}
+				} else if seg, ok := e.store.GetNativeSegment(ctx, ep.ID, "Intro"); ok && seg.Source == "audio" {
+					e.store.DeleteNativeSegment(ctx, ep.ID, "Intro")
+				}
+			}
+			return detected
+		}
+	}
+
+	// No chapter templates in this season: extract fingerprints and run zero-mean pair matching.
 	for i, ep := range eps {
 		if ctx.Err() != nil {
 			return 0
@@ -122,10 +201,9 @@ func (e *Engine) DetectSeasonIntros(ctx context.Context, eps []store.NativeItem)
 		if ctx.Err() != nil {
 			break
 		}
-		if fps[i] == nil || e.store.HasNativeSegment(ctx, ep.ID, "Intro") {
+		if !needIdx[i] || fps[i] == nil {
 			continue
 		}
-		// Compare against up to 2 sibling episodes in the season (prefer neighbors).
 		var peers []int
 		if i+1 < len(eps) && fps[i+1] != nil {
 			peers = append(peers, i+1)
@@ -156,7 +234,7 @@ func (e *Engine) DetectSeasonIntros(ctx context.Context, eps []store.NativeItem)
 				bestStart, bestEnd, bestScore = st, en, sc
 			}
 		}
-		if bestEnd > bestStart && bestScore >= 0.80 {
+		if bestEnd > bestStart && bestScore >= 0.62 {
 			startTicks := int64(bestStart) * jellyfin.Ticks / fpFrameRate
 			endTicks := int64(bestEnd) * jellyfin.Ticks / fpFrameRate
 			if err := e.store.SaveNativeSegment(ctx, store.NativeSegment{
@@ -164,10 +242,13 @@ func (e *Engine) DetectSeasonIntros(ctx context.Context, eps []store.NativeItem)
 				Type:       "Intro",
 				StartTicks: startTicks,
 				EndTicks:   endTicks,
-				Source:     "audio",
+				Source:     "audio2",
 			}); err == nil {
 				detected++
 			}
+		} else if seg, ok := e.store.GetNativeSegment(ctx, ep.ID, "Intro"); ok && seg.Source == "audio" {
+			// Clear stale v1 false positive when v2 finds no true theme match.
+			e.store.DeleteNativeSegment(ctx, ep.ID, "Intro")
 		}
 	}
 	return detected
@@ -178,6 +259,7 @@ func (e *Engine) extractAudioFP(ctx context.Context, path string) (*audioFP, err
 	defer cancel()
 	cmd := exec.CommandContext(tctx, e.ffmpegBin,
 		"-hide_banner", "-loglevel", "error",
+		"-threads", "2",
 		"-t", strconv.Itoa(fpMaxSec),
 		"-i", path,
 		"-vn", "-sn", "-dn",
@@ -194,34 +276,39 @@ func (e *Engine) extractAudioFP(ctx context.Context, path string) (*audioFP, err
 	return ComputeAudioFP(buf.Bytes()), nil
 }
 
-// ComputeAudioFP turns raw 8 kHz mono s16le PCM bytes into normalized 6-band spectral frames.
+// ComputeAudioFP turns raw 8 kHz mono s16le PCM bytes into zero-mean unit-normalized
+// 10-band spectral frames so dot products equal true Pearson correlation (random audio ~0.0).
 func ComputeAudioFP(pcm []byte) *audioFP {
 	nSamples := len(pcm) / 2
 	nFrames := nSamples / fpFrameSize
 	if nFrames <= 0 {
 		return &audioFP{}
 	}
-	// Precompute Goertzel coefficients for our 6 bands.
-	var coeffs [6]float64
+	var coeffs [fpNumBands]float64
 	for b, freq := range fpBands {
 		w := 2 * math.Pi * freq / float64(fpSampleRate)
 		coeffs[b] = 2 * math.Cos(w)
 	}
 
-	frames := make([][6]float32, nFrames)
+	frames := make([][fpNumBands]float32, nFrames)
 	samples := make([]float64, fpFrameSize)
 	for f := 0; f < nFrames; f++ {
 		off := f * fpFrameSize * 2
+		var energy float64
 		for s := 0; s < fpFrameSize; s++ {
-			v := int16(binary.LittleEndian.Uint16(pcm[off+s*2 : off+s*2+2]))
-			samples[s] = float64(v) / 32768.0
+			v := float64(int16(binary.LittleEndian.Uint16(pcm[off+s*2:off+s*2+2]))) / 32768.0
+			samples[s] = v
+			energy += v * v
 		}
-		var vec [6]float64
-		var normSq float64
-		for b := 0; b < 6; b++ {
+		// Leave near-silent frames as zero vector so silence never correlates with silence.
+		if energy/float64(fpFrameSize) < 1e-6 {
+			continue
+		}
+		var vec [fpNumBands]float64
+		var mean float64
+		for b := 0; b < fpNumBands; b++ {
 			c := coeffs[b]
 			var s1, s2 float64
-			// Subsample every 2nd sample for speed (still 4 kHz Nyquist, covers up to 3.2 kHz cleanly? No, keep all samples for 3.2 kHz!).
 			for s := 0; s < fpFrameSize; s++ {
 				s0 := samples[s] + c*s1 - s2
 				s2 = s1
@@ -233,11 +320,17 @@ func ComputeAudioFP(pcm []byte) *audioFP {
 			}
 			lv := math.Log1p(math.Sqrt(power))
 			vec[b] = lv
-			normSq += lv * lv
+			mean += lv
+		}
+		mean /= float64(fpNumBands)
+		var normSq float64
+		for b := 0; b < fpNumBands; b++ {
+			vec[b] -= mean
+			normSq += vec[b] * vec[b]
 		}
 		if normSq > 1e-6 {
 			inv := 1.0 / math.Sqrt(normSq)
-			for b := 0; b < 6; b++ {
+			for b := 0; b < fpNumBands; b++ {
 				frames[f][b] = float32(vec[b] * inv)
 			}
 		}
@@ -245,7 +338,41 @@ func ComputeAudioFP(pcm []byte) *audioFP {
 	return &audioFP{frames: frames}
 }
 
-// matchIntroSpan finds the longest contiguous high-similarity matching diagonal between two episode fingerprints.
+// matchIntroTemplate slides a known chapter-marked intro fingerprint across target to locate
+// the exact opening theme even when the target episode has a different audio mix or no chapters.
+func matchIntroTemplate(target *audioFP, tmpl [][fpNumBands]float32) (start, end int, score float64) {
+	nt, ntpl := len(target.frames), len(tmpl)
+	if nt < ntpl || ntpl < fpMinIntroS*fpFrameRate {
+		return 0, 0, 0
+	}
+	bestPos := -1
+	bestAvg := 0.0
+	for pos := 0; pos <= nt-ntpl; pos++ {
+		sum := 0.0
+		active := 0
+		for k := 0; k < ntpl; k++ {
+			sim := dotBands(target.frames[pos+k], tmpl[k])
+			if sim != 0 {
+				active++
+			}
+			sum += sim
+		}
+		if active < ntpl/3 {
+			continue
+		}
+		avg := sum / float64(ntpl)
+		if avg > bestAvg {
+			bestAvg = avg
+			bestPos = pos
+		}
+	}
+	if bestPos < 0 {
+		return 0, 0, 0
+	}
+	return bestPos, bestPos + ntpl, bestAvg
+}
+
+// matchIntroSpan finds the longest contiguous high-correlation matching diagonal between two episode fingerprints.
 func matchIntroSpan(a, b *audioFP) (startA, endA int, meanSim float64) {
 	na, nb := len(a.frames), len(b.frames)
 	minLen := fpMinIntroS * fpFrameRate
@@ -253,7 +380,7 @@ func matchIntroSpan(a, b *audioFP) (startA, endA int, meanSim float64) {
 	if na < minLen || nb < minLen {
 		return 0, 0, 0
 	}
-	maxLag := 240 * fpFrameRate // intro can appear up to 4 minutes earlier/later (e.g. cold open)
+	maxLag := 240 * fpFrameRate
 
 	bestRank := 0.0
 	bestAvg := 0.0
@@ -265,7 +392,7 @@ func matchIntroSpan(a, b *audioFP) (startA, endA int, meanSim float64) {
 			return
 		}
 		avg := sum / float64(span)
-		if avg < 0.84 {
+		if avg < 0.62 {
 			return
 		}
 		rank := avg * float64(span)
@@ -288,15 +415,14 @@ func matchIntroSpan(a, b *audioFP) (startA, endA int, meanSim float64) {
 			continue
 		}
 
-		// Scan contiguous matching spans along this diagonal.
 		runStart := -1
 		lastGood := -1
 		goodSum := 0.0
 		pendingSum := 0.0
 		lowCount := 0
 		for k := 0; k < diagLen; k++ {
-			sim := dot6(a.frames[i0+k], b.frames[j0+k])
-			if sim >= 0.84 {
+			sim := dotBands(a.frames[i0+k], b.frames[j0+k])
+			if sim >= 0.58 {
 				if runStart < 0 {
 					runStart = k
 					goodSum = 0
@@ -312,8 +438,8 @@ func matchIntroSpan(a, b *audioFP) (startA, endA int, meanSim float64) {
 			} else if runStart >= 0 {
 				lowCount++
 				pendingSum += sim
-				// Allow up to 1.5s of brief mismatch inside a long match.
-				if lowCount > 6 {
+				// Allow up to 2s of brief mismatch (e.g. announcer/silence) inside a theme song.
+				if lowCount > 8 {
 					consider(runStart, lastGood+1, goodSum, i0)
 					runStart = -1
 					lastGood = -1
@@ -330,9 +456,9 @@ func matchIntroSpan(a, b *audioFP) (startA, endA int, meanSim float64) {
 	return bestStart, bestEnd, bestAvg
 }
 
-func dot6(a, b [6]float32) float64 {
+func dotBands(a, b [fpNumBands]float32) float64 {
 	var s float64
-	for i := 0; i < 6; i++ {
+	for i := 0; i < fpNumBands; i++ {
 		s += float64(a[i]) * float64(b[i])
 	}
 	return s
@@ -361,6 +487,7 @@ func (e *Engine) DetectCreditsBlack(ctx context.Context, it store.NativeItem) bo
 	defer cancel()
 	cmd := exec.CommandContext(tctx, e.ffmpegBin,
 		"-hide_banner", "-loglevel", "info",
+		"-threads", "2",
 		"-skip_frame", "nokey",
 		"-ss", strconv.FormatFloat(seekStart, 'f', 1, 64),
 		"-i", it.Path,
@@ -376,7 +503,6 @@ func (e *Engine) DetectCreditsBlack(ctx context.Context, it store.NativeItem) bo
 	if len(matches) == 0 {
 		return false
 	}
-	// Take the earliest clean black transition that leaves at least 20s of credits remaining.
 	var starts []float64
 	for _, m := range matches {
 		if st, err := strconv.ParseFloat(m[1], 64); err == nil {
