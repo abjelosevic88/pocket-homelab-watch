@@ -128,6 +128,13 @@ func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, pat
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && s.nativeAvailable() {
 		if m := reGWItemsID.FindStringSubmatch(path); m != nil && strings.EqualFold(m[2], "Images") {
 			id := normUUID(m[1])
+			if strings.EqualFold(m[3], "Chapter") {
+				idx, err := strconv.Atoi(m[4])
+				if err != nil || !s.native.ServeChapterImage(w, r, id, idx) {
+					http.NotFound(w, r)
+				}
+				return true
+			}
 			if !s.serveNativeImagePublic(w, r, id, m[3]) {
 				http.NotFound(w, r)
 			}
@@ -753,6 +760,13 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 				return
 			}
 		case "images":
+			if strings.EqualFold(subType, "Chapter") {
+				idx, err := strconv.Atoi(m[4])
+				if err != nil || !s.native.ServeChapterImage(w, r, id, idx) {
+					http.NotFound(w, r)
+				}
+				return
+			}
 			if !s.serveNativeImageOrGroup(w, r, u.ID, id, subType) {
 				http.NotFound(w, r)
 			}

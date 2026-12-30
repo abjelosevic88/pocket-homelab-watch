@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -296,6 +297,80 @@ func downscaleBilinear(src image.Image, tw, th int) *image.RGBA {
 		}
 	}
 	return dst
+}
+
+var chapterSem = make(chan struct{}, 3)
+
+// ServeChapterImage extracts (on demand, fast keyframe seek) and caches a 16:9 scene
+// thumbnail for chapterIdx of item id, matching Jellyfin's /Items/{id}/Images/Chapter/{idx}.
+func (e *Engine) ServeChapterImage(w http.ResponseWriter, r *http.Request, id string, chapterIdx int) bool {
+	if chapterIdx < 0 || e.artDir == "" {
+		return false
+	}
+	ctx := r.Context()
+	id = normUUID(id)
+	it, err := e.store.GetNativeItem(ctx, id)
+	if err != nil || it.Path == "" || it.ChaptersJSON == "" || it.ChaptersJSON == "[]" {
+		return false
+	}
+	var chs []jellyfin.Chapter
+	if json.Unmarshal([]byte(it.ChaptersJSON), &chs) != nil || chapterIdx >= len(chs) {
+		return false
+	}
+	chapDir := filepath.Join(e.artDir, "chapters")
+	dst := filepath.Join(chapDir, fmt.Sprintf("%s_%d.jpg", it.ID, chapterIdx))
+	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 {
+		return e.serveImageFile(w, r, dst)
+	}
+	if e.ffmpegBin == "" {
+		return false
+	}
+	select {
+	case chapterSem <- struct{}{}:
+		defer func() { <-chapterSem }()
+	case <-ctx.Done():
+		return false
+	}
+	// Re-check cache after acquiring semaphore (another concurrent request may have generated it).
+	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 {
+		return e.serveImageFile(w, r, dst)
+	}
+
+	startSec := chs[chapterIdx].StartPositionTicks / jellyfin.Ticks
+	// Nudge 5 seconds past chapter start (when safe) to avoid black fade-in transitions.
+	nextSec := it.RunTimeTicks / jellyfin.Ticks
+	if chapterIdx+1 < len(chs) {
+		nextSec = chs[chapterIdx+1].StartPositionTicks / jellyfin.Ticks
+	}
+	if nextSec-startSec > 15 {
+		startSec += 5
+	}
+	if startSec < 0 {
+		startSec = 0
+	}
+
+	_ = os.MkdirAll(chapDir, 0o755)
+	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tmp := dst + ".tmp.jpg"
+	cmd := exec.CommandContext(tctx, e.ffmpegBin,
+		"-hide_banner", "-loglevel", "error",
+		"-ss", strconv.FormatInt(startSec, 10),
+		"-i", it.Path,
+		"-vframes", "1",
+		"-vf", "scale=640:360:force_original_aspect_ratio=increase,crop=640:360,setsar=1",
+		"-q:v", "4",
+		"-y", tmp,
+	)
+	if err := cmd.Run(); err != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	return e.serveImageFile(w, r, dst)
 }
 
 func (e *Engine) ensureEpisodeThumb(ctx context.Context, itemID, videoPath string, runtimeTicks int64) string {

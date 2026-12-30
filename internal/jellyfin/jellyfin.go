@@ -457,6 +457,7 @@ type Person struct {
 type Chapter struct {
 	StartPositionTicks int64  `json:"StartPositionTicks"`
 	Name               string `json:"Name,omitempty"`
+	ImageTag           string `json:"ImageTag,omitempty"`
 	ImageDateModified  string `json:"ImageDateModified"`
 }
 
