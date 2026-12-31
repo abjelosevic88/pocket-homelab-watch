@@ -205,6 +205,26 @@ func (e *Engine) enrichSeriesTVMaze(ctx context.Context, it *store.NativeItem) *
 					}
 				}
 			}
+			if backdropURL == "" {
+				for _, img := range data.Embedded.Images {
+					if img.Resolutions.Original.URL != "" && img.Resolutions.Original.Width > img.Resolutions.Original.Height {
+						backdropURL = img.Resolutions.Original.URL
+						break
+					}
+				}
+			}
+			if backdropURL == "" {
+				for _, ep := range data.Embedded.Episodes {
+					if ep.Image.Original != "" {
+						backdropURL = ep.Image.Original
+						break
+					}
+					if ep.Image.Medium != "" {
+						backdropURL = ep.Image.Medium
+						break
+					}
+				}
+			}
 			if backdropURL != "" && downloadArtFile(ctx, backdropURL, backdropDst) {
 				it.BackdropPath = backdropDst
 			}
