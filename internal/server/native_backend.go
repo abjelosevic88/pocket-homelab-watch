@@ -199,6 +199,17 @@ func (b *nativeBackend) Item(ctx context.Context, id string) (*jellyfin.Item, er
 	if p, perr := b.s.store.GetNativePlaylist(ctx, b.u.ID, id); perr == nil {
 		return b.playlistToJF(*p), nil
 	}
+	// Virtual library root folders (Wholphin opens Movies/Shows/Collections/Playlists via GET /Items/{viewID}).
+	switch id {
+	case nativeMoviesViewID:
+		return &jellyfin.Item{ID: nativeMoviesViewID, Name: "Movies", SortName: "Movies", Type: "CollectionFolder", MediaType: "Unknown", CollectionType: "movies", IsFolder: true, UserData: &jellyfin.UserData{Key: id, ItemID: id}}, nil
+	case nativeShowsViewID:
+		return &jellyfin.Item{ID: nativeShowsViewID, Name: "Shows", SortName: "Shows", Type: "CollectionFolder", MediaType: "Unknown", CollectionType: "tvshows", IsFolder: true, UserData: &jellyfin.UserData{Key: id, ItemID: id}}, nil
+	case nativeCollectionsViewID:
+		return &jellyfin.Item{ID: nativeCollectionsViewID, Name: "Collections", SortName: "Collections", Type: "CollectionFolder", MediaType: "Unknown", CollectionType: "boxsets", IsFolder: true, UserData: &jellyfin.UserData{Key: id, ItemID: id}}, nil
+	case nativePlaylistsViewID:
+		return &jellyfin.Item{ID: nativePlaylistsViewID, Name: "Playlists", SortName: "Playlists", Type: "CollectionFolder", MediaType: "Unknown", CollectionType: "playlists", IsFolder: true, UserData: &jellyfin.UserData{Key: id, ItemID: id}}, nil
+	}
 	// Could be a Person ID!
 	if p, perr := b.s.store.GetNativePerson(ctx, id); perr == nil {
 		res := jellyfin.Item{
@@ -207,12 +218,23 @@ func (b *nativeBackend) Item(ctx context.Context, id string) (*jellyfin.Item, er
 			SortName:  p.Name,
 			Type:      "Person",
 			MediaType: "Unknown",
-			ImageTags: map[string]string{},
-		}
-		if p.PhotoPath != "" && !strings.HasPrefix(p.PhotoPath, "http") {
-			res.ImageTags["Primary"] = store.NativeID(p.PhotoPath)[:8]
+			ImageTags: map[string]string{"Primary": "p1"},
+			UserData:  &jellyfin.UserData{Key: p.ID, ItemID: p.ID},
 		}
 		return &res, nil
+	}
+	// Could be a Genre or Studio ID!
+	if all, aerr := b.s.store.AllNativeMedia(ctx); aerr == nil {
+		for _, m := range all {
+			if m.Studio != "" && store.NativeID("studio", m.Studio) == id {
+				return &jellyfin.Item{ID: id, Name: m.Studio, SortName: m.Studio, Type: "Studio", MediaType: "Unknown", ImageTags: map[string]string{"Primary": "s1"}, UserData: &jellyfin.UserData{Key: id, ItemID: id}}, nil
+			}
+			for _, g := range m.Genres {
+				if store.NativeID("genre", g) == id {
+					return &jellyfin.Item{ID: id, Name: g, SortName: g, Type: "Genre", MediaType: "Unknown", ImageTags: map[string]string{"Primary": "g1"}, UserData: &jellyfin.UserData{Key: id, ItemID: id}}, nil
+				}
+			}
+		}
 	}
 	return nil, &jellyfin.Error{Status: 404, Msg: "not found"}
 }
@@ -265,9 +287,14 @@ func (b *nativeBackend) Items(ctx context.Context, q url.Values) (*jellyfin.Item
 		}
 		out := make([]jellyfin.Item, 0, len(people))
 		for _, p := range people {
-			it := jellyfin.Item{ID: p.ID, Name: p.Name, SortName: p.Name, Type: "Person", MediaType: "Unknown", ImageTags: map[string]string{}}
-			if p.PhotoPath != "" && !strings.HasPrefix(p.PhotoPath, "http") {
-				it.ImageTags["Primary"] = store.NativeID(p.PhotoPath)[:8]
+			it := jellyfin.Item{
+				ID:        p.ID,
+				Name:      p.Name,
+				SortName:  p.Name,
+				Type:      "Person",
+				MediaType: "Unknown",
+				ImageTags: map[string]string{"Primary": "p1"},
+				UserData:  &jellyfin.UserData{Key: p.ID, ItemID: p.ID},
 			}
 			out = append(out, it)
 		}
@@ -294,6 +321,9 @@ func (b *nativeBackend) Items(ctx context.Context, q url.Values) (*jellyfin.Item
 
 	typeSet := csvSet(typesCSV)
 	genreSet := csvSet(q.Get("Genres"))
+	genreIDSet := csvSet(q.Get("GenreIds"))
+	studioSet := csvSet(q.Get("Studios"))
+	studioIDSet := csvSet(q.Get("StudioIds"))
 	yearSet := csvSet(q.Get("Years"))
 	filterSet := csvSet(q.Get("Filters"))
 	searchTerm := strings.ToLower(strings.TrimSpace(q.Get("SearchTerm")))
@@ -329,21 +359,29 @@ func (b *nativeBackend) Items(ctx context.Context, q url.Values) (*jellyfin.Item
 				if it.Type != "Series" && it.Type != "Season" && it.Type != "Episode" {
 					continue
 				}
+				if len(typeSet) == 0 && !strings.EqualFold(q.Get("Recursive"), "true") && it.Type != "Series" {
+					continue
+				}
 			default:
 				if it.SeriesID != parentID && it.SeasonID != parentID {
 					continue
 				}
 			}
 		}
-		if len(genreSet) > 0 {
+		if len(genreSet) > 0 || len(genreIDSet) > 0 {
 			matched := false
 			for _, g := range it.Genres {
-				if genreSet[strings.ToLower(g)] {
+				if genreSet[strings.ToLower(g)] || genreIDSet[store.NativeID("genre", g)] {
 					matched = true
 					break
 				}
 			}
 			if !matched {
+				continue
+			}
+		}
+		if len(studioSet) > 0 || len(studioIDSet) > 0 {
+			if it.Studio == "" || (!studioSet[strings.ToLower(it.Studio)] && !studioIDSet[store.NativeID("studio", it.Studio)]) {
 				continue
 			}
 		}
@@ -648,9 +686,190 @@ func (b *nativeBackend) Genres(ctx context.Context, types string) (*jellyfin.Ite
 	}
 	out := make([]jellyfin.Item, 0, len(names))
 	for _, g := range names {
-		out = append(out, jellyfin.Item{ID: store.NativeID("genre", g), Name: g, SortName: g, Type: "Genre", MediaType: "Unknown"})
+		gid := store.NativeID("genre", g)
+		out = append(out, jellyfin.Item{
+			ID:        gid,
+			Name:      g,
+			SortName:  g,
+			Type:      "Genre",
+			MediaType: "Unknown",
+			ImageTags: map[string]string{"Primary": "g1"},
+			UserData:  &jellyfin.UserData{Key: gid, ItemID: gid},
+		})
 	}
 	return &jellyfin.Items{Items: out, TotalRecordCount: len(out)}, nil
+}
+
+func (b *nativeBackend) genresPaged(ctx context.Context, q url.Values) (*jellyfin.Items, error) {
+	typ := q.Get("IncludeItemTypes")
+	if typ == "" {
+		switch q.Get("ParentId") {
+		case nativeMoviesViewID:
+			typ = "Movie"
+		case nativeShowsViewID:
+			typ = "Series"
+		}
+	}
+	res, err := b.Genres(ctx, typ)
+	if err != nil || res == nil {
+		return res, err
+	}
+	return paginateItems(res.Items, q), nil
+}
+
+func paginateItems(items []jellyfin.Item, q url.Values) *jellyfin.Items {
+	total := len(items)
+	start, _ := strconv.Atoi(q.Get("StartIndex"))
+	if start < 0 {
+		start = 0
+	}
+	if start > total {
+		start = total
+	}
+	lim, _ := strconv.Atoi(q.Get("Limit"))
+	end := total
+	if lim > 0 && start+lim < end {
+		end = start + lim
+	}
+	page := items[start:end]
+	if page == nil {
+		page = []jellyfin.Item{}
+	}
+	return &jellyfin.Items{Items: page, TotalRecordCount: total, StartIndex: start}
+}
+
+func (b *nativeBackend) studios(ctx context.Context, q url.Values) (*jellyfin.Items, error) {
+	all, err := b.s.store.AllNativeMedia(ctx)
+	if err != nil {
+		return nil, err
+	}
+	wantType := strings.ToLower(q.Get("IncludeItemTypes"))
+	if wantType == "" {
+		switch q.Get("ParentId") {
+		case nativeMoviesViewID:
+			wantType = "movie"
+		case nativeShowsViewID:
+			wantType = "series"
+		}
+	}
+	seen := map[string]string{}
+	for _, it := range all {
+		if it.Studio == "" || (it.Type != "Movie" && it.Type != "Series") {
+			continue
+		}
+		if wantType != "" && !strings.Contains(wantType, strings.ToLower(it.Type)) {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(it.Studio))
+		if _, ok := seen[key]; !ok {
+			seen[key] = strings.TrimSpace(it.Studio)
+		}
+	}
+	names := make([]string, 0, len(seen))
+	for _, n := range seen {
+		names = append(names, n)
+	}
+	sort.Slice(names, func(i, j int) bool { return strings.ToLower(names[i]) < strings.ToLower(names[j]) })
+	out := make([]jellyfin.Item, 0, len(names))
+	for _, name := range names {
+		sid := store.NativeID("studio", name)
+		out = append(out, jellyfin.Item{
+			ID:        sid,
+			Name:      name,
+			SortName:  name,
+			Type:      "Studio",
+			MediaType: "Unknown",
+			ImageTags: map[string]string{"Primary": "s1"},
+			UserData:  &jellyfin.UserData{Key: sid, ItemID: sid},
+		})
+	}
+	return paginateItems(out, q), nil
+}
+
+func (b *nativeBackend) filtersLegacy(ctx context.Context, q url.Values) map[string]any {
+	all, _ := b.s.store.AllNativeMedia(ctx)
+	wantType := strings.ToLower(q.Get("IncludeItemTypes"))
+	if wantType == "" {
+		switch q.Get("ParentId") {
+		case nativeMoviesViewID:
+			wantType = "movie"
+		case nativeShowsViewID:
+			wantType = "series"
+		}
+	}
+	gMap, rMap, yMap := map[string]bool{}, map[string]bool{}, map[int]bool{}
+	for _, it := range all {
+		if it.Type != "Movie" && it.Type != "Series" {
+			continue
+		}
+		if wantType != "" && !strings.Contains(wantType, strings.ToLower(it.Type)) {
+			continue
+		}
+		for _, g := range it.Genres {
+			if g != "" {
+				gMap[g] = true
+			}
+		}
+		if it.OfficialRating != "" {
+			rMap[it.OfficialRating] = true
+		}
+		if it.Year > 1800 {
+			yMap[it.Year] = true
+		}
+	}
+	genres := make([]string, 0, len(gMap))
+	for g := range gMap {
+		genres = append(genres, g)
+	}
+	sort.Strings(genres)
+	ratings := make([]string, 0, len(rMap))
+	for r := range rMap {
+		ratings = append(ratings, r)
+	}
+	sort.Strings(ratings)
+	years := make([]int, 0, len(yMap))
+	for y := range yMap {
+		years = append(years, y)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(years)))
+	return map[string]any{"Genres": genres, "Tags": []string{}, "OfficialRatings": ratings, "Years": years}
+}
+
+func (b *nativeBackend) filters2(ctx context.Context, q url.Values) map[string]any {
+	all, _ := b.s.store.AllNativeMedia(ctx)
+	wantType := strings.ToLower(q.Get("IncludeItemTypes"))
+	if wantType == "" {
+		switch q.Get("ParentId") {
+		case nativeMoviesViewID:
+			wantType = "movie"
+		case nativeShowsViewID:
+			wantType = "series"
+		}
+	}
+	gMap := map[string]bool{}
+	for _, it := range all {
+		if it.Type != "Movie" && it.Type != "Series" {
+			continue
+		}
+		if wantType != "" && !strings.Contains(wantType, strings.ToLower(it.Type)) {
+			continue
+		}
+		for _, g := range it.Genres {
+			if g != "" {
+				gMap[g] = true
+			}
+		}
+	}
+	names := make([]string, 0, len(gMap))
+	for g := range gMap {
+		names = append(names, g)
+	}
+	sort.Strings(names)
+	genres := make([]jellyfin.NameID, 0, len(names))
+	for _, g := range names {
+		genres = append(genres, jellyfin.NameID{Name: g, ID: store.NativeID("genre", g)})
+	}
+	return map[string]any{"Genres": genres, "Tags": []string{}}
 }
 
 func (b *nativeBackend) SetPlayed(ctx context.Context, id string, played bool) error {
@@ -934,6 +1153,13 @@ func (b *nativeBackend) toJFItem(
 	if it.Tagline != "" {
 		jf.Taglines = []string{it.Tagline}
 	}
+	if len(it.Genres) > 0 {
+		for _, g := range it.Genres {
+			if g != "" {
+				jf.GenreItems = append(jf.GenreItems, jellyfin.NameID{Name: g, ID: store.NativeID("genre", g)})
+			}
+		}
+	}
 	if it.Studio != "" {
 		jf.Studios = []jellyfin.NameID{{Name: it.Studio, ID: store.NativeID("studio", it.Studio)}}
 	}
@@ -1081,10 +1307,7 @@ func (b *nativeBackend) toJFItem(
 			}
 		}
 		for _, p := range people {
-			jp := jellyfin.Person{ID: p.ID, Name: p.Name, Role: p.Role, Type: normalizePersonKind(p.Kind)}
-			if p.PhotoPath != "" && !strings.HasPrefix(p.PhotoPath, "http") {
-				jp.PrimaryImageTag = store.NativeID(p.PhotoPath)[:8]
-			}
+			jp := jellyfin.Person{ID: p.ID, Name: p.Name, Role: p.Role, Type: normalizePersonKind(p.Kind), PrimaryImageTag: "p1"}
 			jf.People = append(jf.People, jp)
 		}
 	}

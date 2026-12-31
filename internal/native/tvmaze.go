@@ -24,7 +24,13 @@ type tvmazeShow struct {
 	Premiered string   `json:"premiered"`
 	Status    string   `json:"status"`
 	Genres    []string `json:"genres"`
-	Rating    struct {
+	Network   *struct {
+		Name string `json:"name"`
+	} `json:"network"`
+	WebChannel *struct {
+		Name string `json:"name"`
+	} `json:"webChannel"`
+	Rating struct {
 		Average float64 `json:"average"`
 	} `json:"rating"`
 	Image struct {
@@ -152,6 +158,13 @@ func (e *Engine) enrichSeriesTVMaze(ctx context.Context, it *store.NativeItem) *
 	}
 	if len(it.Genres) == 0 && len(data.Genres) > 0 {
 		it.Genres = data.Genres
+	}
+	if it.Studio == "" {
+		if data.Network != nil && strings.TrimSpace(data.Network.Name) != "" {
+			it.Studio = strings.TrimSpace(data.Network.Name)
+		} else if data.WebChannel != nil && strings.TrimSpace(data.WebChannel.Name) != "" {
+			it.Studio = strings.TrimSpace(data.WebChannel.Name)
+		}
 	}
 	if it.CommunityRating == 0 && data.Rating.Average > 0 {
 		it.CommunityRating = data.Rating.Average
@@ -297,6 +310,109 @@ func (e *Engine) ensureTVMazeEpisodeThumb(ctx context.Context, it *store.NativeI
 	_ = os.MkdirAll(epDir, 0o755)
 	_ = os.WriteFile(miss, []byte("1"), 0o644)
 	return ""
+}
+
+// ensurePersonPhoto resolves and permanently caches an actor/director portrait under
+// DATA_DIR/native-art/people/{id}.jpg from:
+// 1) existing cache, 2) local file path from NFO (copied into cache), 3) HTTP(S) URL from NFO,
+// or 4) free TVMaze people search fallback (zero API key required).
+func (e *Engine) ensurePersonPhoto(ctx context.Context, p *store.NativePerson) string {
+	if e.artDir == "" || p == nil || p.ID == "" {
+		return ""
+	}
+	dir := filepath.Join(e.artDir, "people")
+	dst := filepath.Join(dir, p.ID+".jpg")
+	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 {
+		return dst
+	}
+	if p.PhotoPath != "" {
+		if strings.HasPrefix(p.PhotoPath, "http://") || strings.HasPrefix(p.PhotoPath, "https://") {
+			_ = os.MkdirAll(dir, 0o755)
+			if downloadArtFile(ctx, p.PhotoPath, dst) {
+				return dst
+			}
+		} else if fi, err := os.Stat(p.PhotoPath); err == nil && !fi.IsDir() && fi.Size() > 0 {
+			// Copy into Pocket Watch's own cache so portraits remain even if external folders are removed.
+			_ = os.MkdirAll(dir, 0o755)
+			if copyFile(p.PhotoPath, dst) {
+				return dst
+			}
+			return p.PhotoPath
+		}
+	}
+	if p.Name == "" {
+		return ""
+	}
+	miss := filepath.Join(dir, p.ID+".miss")
+	if fi, err := os.Stat(miss); err == nil && time.Since(fi.ModTime()) < 7*24*time.Hour {
+		return ""
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	u := "https://api.tvmaze.com/search/people?q=" + url.QueryEscape(strings.TrimSpace(p.Name))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
+	if err == nil {
+		req.Header.Set("User-Agent", "PocketWatch/1.0")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var results []struct {
+					Person struct {
+						Name  string `json:"name"`
+						Image struct {
+							Original string `json:"original"`
+							Medium   string `json:"medium"`
+						} `json:"image"`
+					} `json:"person"`
+				}
+				if json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&results) == nil {
+					for _, r := range results {
+						if !strings.EqualFold(strings.TrimSpace(r.Person.Name), strings.TrimSpace(p.Name)) {
+							continue
+						}
+						imgURL := r.Person.Image.Original
+						if imgURL == "" {
+							imgURL = r.Person.Image.Medium
+						}
+						if imgURL != "" {
+							_ = os.MkdirAll(dir, 0o755)
+							if downloadArtFile(ctx, imgURL, dst) {
+								return dst
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	_ = os.WriteFile(miss, []byte("1"), 0o644)
+	return ""
+}
+
+func copyFile(src, dst string) bool {
+	in, err := os.Open(src)
+	if err != nil {
+		return false
+	}
+	defer in.Close()
+	tmp := dst + ".tmp"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return false
+	}
+	_, err = io.Copy(out, in)
+	_ = out.Close()
+	if err != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	return true
 }
 
 func downloadArtFile(ctx context.Context, rawURL, dst string) bool {

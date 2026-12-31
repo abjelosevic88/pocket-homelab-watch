@@ -40,11 +40,10 @@ func (e *Engine) ServeImage(w http.ResponseWriter, r *http.Request, id, imgType 
 	// Check person first if not an item.
 	it, err := e.store.GetNativeItem(ctx, id)
 	if err != nil {
-		if p, perr := e.store.GetNativePerson(ctx, id); perr == nil && p.PhotoPath != "" {
-			if strings.HasPrefix(p.PhotoPath, "http://") || strings.HasPrefix(p.PhotoPath, "https://") {
-				return false
+		if p, perr := e.store.GetNativePerson(ctx, id); perr == nil {
+			if photo := e.ensurePersonPhoto(ctx, p); photo != "" {
+				return e.serveImageFile(w, r, photo)
 			}
-			return e.serveImageFile(w, r, p.PhotoPath)
 		}
 		return false
 	}

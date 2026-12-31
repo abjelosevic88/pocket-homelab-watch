@@ -61,6 +61,9 @@ var canonicalGatewayQueryKeys = map[string]string{
 	"excludeitemtypes":    "ExcludeItemTypes",
 	"mediatypes":          "MediaTypes",
 	"genres":              "Genres",
+	"genreids":            "GenreIds",
+	"studios":             "Studios",
+	"studioids":           "StudioIds",
 	"years":               "Years",
 	"filters":             "Filters",
 	"searchterm":          "SearchTerm",
@@ -93,7 +96,7 @@ func normQueryUUIDs(q url.Values) url.Values {
 		if mapped, ok := canonicalGatewayQueryKeys[lk]; ok {
 			ck = mapped
 		}
-		isUUID := lk == "parentid" || lk == "seriesid" || lk == "seasonid" || lk == "userid" || lk == "ids" || lk == "personids" || lk == "excludeitemids" || lk == "mediasourceid"
+		isUUID := lk == "parentid" || lk == "seriesid" || lk == "seasonid" || lk == "userid" || lk == "ids" || lk == "personids" || lk == "excludeitemids" || lk == "mediasourceid" || lk == "genreids" || lk == "studioids"
 		// Join repeated parameters (e.g. includeItemTypes=Movie&includeItemTypes=Episode)
 		// into comma-separated form so csvSet/splitCSV handles both styles seamlessly.
 		var parts []string
@@ -514,11 +517,39 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
 	}
-	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Items/Filters") || strings.EqualFold(path, "/Items/Filters2")) {
-		writeJSON(w, http.StatusOK, map[string]any{"Genres": []string{}, "Tags": []string{}, "OfficialRatings": []string{}, "Years": []int{}})
+	if r.Method == http.MethodGet && strings.EqualFold(path, "/Items/Filters") {
+		nbTyped := &nativeBackend{s: s, u: u, account: jc.user}
+		writeJSON(w, http.StatusOK, nbTyped.filtersLegacy(ctx, q))
 		return
 	}
-	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Studios") || strings.EqualFold(path, "/Years") || strings.EqualFold(path, "/MusicGenres") || strings.EqualFold(path, "/Artists") || strings.EqualFold(path, "/Channels") || strings.EqualFold(path, "/LiveTv/Channels")) {
+	if r.Method == http.MethodGet && strings.EqualFold(path, "/Items/Filters2") {
+		nbTyped := &nativeBackend{s: s, u: u, account: jc.user}
+		writeJSON(w, http.StatusOK, nbTyped.filters2(ctx, q))
+		return
+	}
+	if r.Method == http.MethodGet && strings.EqualFold(path, "/Studios") {
+		nbTyped := &nativeBackend{s: s, u: u, account: jc.user}
+		res, _ := nbTyped.studios(ctx, q)
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(strings.ToLower(path), "/studios/") {
+		name, _ := url.PathUnescape(strings.TrimPrefix(path[len("/studios/"):], "/"))
+		if name != "" {
+			sid := store.NativeID("studio", name)
+			writeJSON(w, http.StatusOK, jellyfin.Item{ID: sid, Name: name, SortName: name, Type: "Studio", MediaType: "Unknown", ImageTags: map[string]string{"Primary": "s1"}, UserData: &jellyfin.UserData{Key: sid, ItemID: sid}})
+			return
+		}
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(strings.ToLower(path), "/genres/") {
+		name, _ := url.PathUnescape(strings.TrimPrefix(path[len("/genres/"):], "/"))
+		if name != "" {
+			gid := store.NativeID("genre", name)
+			writeJSON(w, http.StatusOK, jellyfin.Item{ID: gid, Name: name, SortName: name, Type: "Genre", MediaType: "Unknown", ImageTags: map[string]string{"Primary": "g1"}, UserData: &jellyfin.UserData{Key: gid, ItemID: gid}})
+			return
+		}
+	}
+	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Years") || strings.EqualFold(path, "/MusicGenres") || strings.EqualFold(path, "/Artists") || strings.EqualFold(path, "/Channels") || strings.EqualFold(path, "/LiveTv/Channels")) {
 		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
 		return
 	}
@@ -676,7 +707,8 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 			writeJSON(w, http.StatusOK, res)
 			return
 		case "/genres":
-			res, _ := nb.Genres(ctx, q.Get("IncludeItemTypes"))
+			nbTyped := &nativeBackend{s: s, u: u, account: jc.user}
+			res, _ := nbTyped.genresPaged(ctx, q)
 			writeJSON(w, http.StatusOK, res)
 			return
 		case "/persons":
@@ -1048,6 +1080,22 @@ func (s *Server) serveNativeImagePublic(w http.ResponseWriter, r *http.Request, 
 	}
 	if c, err := s.store.GetNativeCollection(r.Context(), id); err == nil && c.FirstItemID != "" {
 		return s.native.ServeImage(w, r, c.FirstItemID, imgType)
+	}
+	// Support artwork for Genre & Studio cards by falling back to a matching title's artwork.
+	if all, err := s.store.AllNativeMedia(r.Context()); err == nil {
+		for _, it := range all {
+			if it.Type != "Movie" && it.Type != "Series" {
+				continue
+			}
+			if it.Studio != "" && store.NativeID("studio", it.Studio) == id {
+				return s.native.ServeImage(w, r, it.ID, imgType)
+			}
+			for _, g := range it.Genres {
+				if store.NativeID("genre", g) == id {
+					return s.native.ServeImage(w, r, it.ID, imgType)
+				}
+			}
+		}
 	}
 	return false
 }

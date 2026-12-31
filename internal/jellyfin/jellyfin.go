@@ -495,6 +495,7 @@ type Item struct {
 	Overview                string                          `json:"Overview,omitempty"`
 	Taglines                []string                        `json:"Taglines,omitempty"`
 	Genres                  []string                        `json:"Genres,omitempty"`
+	GenreItems              []NameID                        `json:"GenreItems,omitempty"`
 	Studios                 []NameID                        `json:"Studios,omitempty"`
 	People                  []Person                        `json:"People,omitempty"`
 	ProviderIDs             map[string]string               `json:"ProviderIds,omitempty"`
