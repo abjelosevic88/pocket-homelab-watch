@@ -66,6 +66,7 @@ var canonicalGatewayQueryKeys = map[string]string{
 	"studioids":           "StudioIds",
 	"years":               "Years",
 	"filters":             "Filters",
+	"imagetypes":          "ImageTypes",
 	"searchterm":          "SearchTerm",
 	"namestartswith":      "NameStartsWith",
 	"namelessthan":        "NameLessThan",

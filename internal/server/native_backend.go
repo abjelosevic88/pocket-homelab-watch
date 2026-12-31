@@ -326,6 +326,7 @@ func (b *nativeBackend) Items(ctx context.Context, q url.Values) (*jellyfin.Item
 	studioIDSet := csvSet(q.Get("StudioIds"))
 	yearSet := csvSet(q.Get("Years"))
 	filterSet := csvSet(q.Get("Filters"))
+	imageTypeSet := csvSet(q.Get("ImageTypes"))
 	searchTerm := strings.ToLower(strings.TrimSpace(q.Get("SearchTerm")))
 	startsWith := strings.ToLower(q.Get("NameStartsWith"))
 	lessThan := strings.ToLower(q.Get("NameLessThan"))
@@ -421,6 +422,26 @@ func (b *nativeBackend) Items(ctx context.Context, q url.Values) (*jellyfin.Item
 				continue
 			}
 		}
+		// Filter by required image types (e.g. Wholphin sends imageTypes=Backdrop
+		// when picking random genre artwork, and crashes if BackdropImageTags is empty).
+		if len(imageTypeSet) > 0 {
+			hasAny := false
+			if imageTypeSet["backdrop"] && len(jf.BackdropImageTags) > 0 {
+				hasAny = true
+			}
+			if imageTypeSet["primary"] && jf.ImageTags["Primary"] != "" {
+				hasAny = true
+			}
+			if imageTypeSet["thumb"] && jf.ImageTags["Thumb"] != "" {
+				hasAny = true
+			}
+			if imageTypeSet["logo"] && jf.ImageTags["Logo"] != "" {
+				hasAny = true
+			}
+			if !hasAny {
+				continue
+			}
+		}
 		filtered = append(filtered, jf)
 	}
 
@@ -434,8 +455,10 @@ func (b *nativeBackend) Items(ctx context.Context, q url.Values) (*jellyfin.Item
 		start = total
 	}
 	filtered = filtered[start:]
-	if lim, err := strconv.Atoi(q.Get("Limit")); err == nil && lim > 0 && lim < len(filtered) {
-		filtered = filtered[:lim]
+	if limRaw := strings.TrimSpace(q.Get("Limit")); limRaw != "" {
+		if lim, err := strconv.Atoi(limRaw); err == nil && lim >= 0 && lim < len(filtered) {
+			filtered = filtered[:lim]
+		}
 	}
 	if filtered == nil {
 		filtered = []jellyfin.Item{}
@@ -718,6 +741,24 @@ func (b *nativeBackend) genresPaged(ctx context.Context, q url.Values) (*jellyfi
 }
 
 func paginateItems(items []jellyfin.Item, q url.Values) *jellyfin.Items {
+	if lessThan := strings.ToLower(q.Get("NameLessThan")); lessThan != "" {
+		var kept []jellyfin.Item
+		for _, it := range items {
+			if strings.ToLower(it.SortName) < lessThan {
+				kept = append(kept, it)
+			}
+		}
+		items = kept
+	}
+	if startsWith := strings.ToLower(q.Get("NameStartsWith")); startsWith != "" {
+		var kept []jellyfin.Item
+		for _, it := range items {
+			if strings.HasPrefix(strings.ToLower(it.SortName), startsWith) {
+				kept = append(kept, it)
+			}
+		}
+		items = kept
+	}
 	total := len(items)
 	start, _ := strconv.Atoi(q.Get("StartIndex"))
 	if start < 0 {
@@ -726,10 +767,11 @@ func paginateItems(items []jellyfin.Item, q url.Values) *jellyfin.Items {
 	if start > total {
 		start = total
 	}
-	lim, _ := strconv.Atoi(q.Get("Limit"))
 	end := total
-	if lim > 0 && start+lim < end {
-		end = start + lim
+	if limRaw := strings.TrimSpace(q.Get("Limit")); limRaw != "" {
+		if lim, err := strconv.Atoi(limRaw); err == nil && lim >= 0 && start+lim < end {
+			end = start + lim
+		}
 	}
 	page := items[start:end]
 	if page == nil {
