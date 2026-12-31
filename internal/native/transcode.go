@@ -431,6 +431,21 @@ func (e *Engine) DecidePlayback(it *store.NativeItem, rawBody map[string]any) (*
 		if st.AudioSpatialFormat == "" {
 			st.AudioSpatialFormat = "None"
 		}
+		if st.LocalizedUndefined == "" {
+			st.LocalizedUndefined = "Undefined"
+		}
+		if st.LocalizedDefault == "" {
+			st.LocalizedDefault = "Default"
+		}
+		if st.LocalizedForced == "" {
+			st.LocalizedForced = "Forced"
+		}
+		if st.LocalizedExternal == "" {
+			st.LocalizedExternal = "External"
+		}
+		if st.LocalizedHearingImpaired == "" {
+			st.LocalizedHearingImpaired = "Hearing Impaired"
+		}
 		if st.Type == "Subtitle" {
 			if st.IsTextSubtitleStream {
 				st.SupportsExternalStream = true

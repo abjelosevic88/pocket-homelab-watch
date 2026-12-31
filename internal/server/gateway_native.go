@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -267,8 +268,88 @@ func (s *Server) handleGatewayPublic(w http.ResponseWriter, r *http.Request, pat
 	return false
 }
 
-func gatewayUserDTO(u *store.User, serverID string) map[string]any {
+func gatewayISO6392(raw string) string {
+	// Take the first language if comma-separated (e.g. "sr,en" -> "srp").
+	s := strings.TrimSpace(strings.ToLower(strings.Split(raw, ",")[0]))
+	if s == "" {
+		return ""
+	}
+	m := map[string]string{
+		"sr": "srp", "srp": "srp", "scc": "srp", "serbian": "srp",
+		"hr": "hrv", "hrv": "hrv", "scr": "hrv", "croatian": "hrv",
+		"bs": "bos", "bos": "bos", "bosnian": "bos",
+		"sl": "slv", "slv": "slv", "slovenian": "slv",
+		"mk": "mkd", "mkd": "mkd", "macedonian": "mkd",
+		"en": "eng", "eng": "eng", "english": "eng",
+		"de": "deu", "deu": "deu", "ger": "deu", "german": "deu",
+		"fr": "fra", "fra": "fra", "fre": "fra", "french": "fra",
+		"es": "spa", "spa": "spa", "spanish": "spa",
+		"it": "ita", "ita": "ita", "italian": "ita",
+		"pt": "por", "por": "por", "portuguese": "por",
+		"nl": "nld", "nld": "nld", "dut": "nld", "dutch": "nld",
+		"pl": "pol", "pol": "pol", "polish": "pol",
+		"ru": "rus", "rus": "rus", "russian": "rus",
+		"ja": "jpn", "jpn": "jpn", "japanese": "jpn",
+		"ko": "kor", "kor": "kor", "korean": "kor",
+		"zh": "zho", "zho": "zho", "chi": "zho", "chinese": "zho",
+		"sv": "swe", "swe": "swe", "swedish": "swe",
+		"no": "nor", "nor": "nor", "norwegian": "nor",
+		"da": "dan", "dan": "dan", "danish": "dan",
+		"fi": "fin", "fin": "fin", "finnish": "fin",
+		"tr": "tur", "tur": "tur", "turkish": "tur",
+		"ar": "ara", "ara": "ara", "arabic": "ara",
+		"el": "ell", "ell": "ell", "gre": "ell", "greek": "ell",
+		"hu": "hun", "hun": "hun", "hungarian": "hun",
+		"cs": "ces", "ces": "ces", "cze": "ces", "czech": "ces",
+		"ro": "ron", "ron": "ron", "rum": "ron", "romanian": "ron",
+		"bg": "bul", "bul": "bul", "bulgarian": "bul",
+		"uk": "ukr", "ukr": "ukr", "ukrainian": "ukr",
+	}
+	if iso, ok := m[s]; ok {
+		return iso
+	}
+	return s
+}
+
+func (s *Server) gatewayUserDTO(ctx context.Context, u *store.User, serverID string) map[string]any {
 	isAdmin := u.Role == "admin"
+	st, _ := s.store.GetSettings(ctx, u.ID)
+	subLang := gatewayISO6392(st.SubtitleLang)
+	audioLang := gatewayISO6392(st.AudioLang)
+	subMode := "Default"
+	switch strings.ToLower(strings.TrimSpace(st.SubtitleMode)) {
+	case "always":
+		subMode = "Always"
+	case "forced":
+		subMode = "OnlyForced"
+	case "off":
+		subMode = "None"
+	case "auto":
+		if subLang != "" {
+			subMode = "Smart"
+		}
+	}
+	cfg := map[string]any{
+		"PlayDefaultAudioTrack":      audioLang == "",
+		"DisplayMissingEpisodes":     false,
+		"GroupedFolders":             []string{},
+		"SubtitleMode":               subMode,
+		"DisplayCollectionsView":     true,
+		"EnableLocalPassword":        false,
+		"OrderedViews":               []string{},
+		"LatestItemsExcludes":        []string{},
+		"MyMediaExcludes":            []string{},
+		"HidePlayedInLatest":         true,
+		"RememberAudioSelections":    true,
+		"RememberSubtitleSelections": true,
+		"EnableNextEpisodeAutoPlay":  st.AutoplayNext,
+	}
+	if subLang != "" {
+		cfg["SubtitleLanguagePreference"] = subLang
+	}
+	if audioLang != "" {
+		cfg["AudioLanguagePreference"] = audioLang
+	}
 	return map[string]any{
 		"Id":                        nativeUserUUID(u.ID),
 		"Name":                      firstNonEmpty(u.Name, u.Email),
@@ -277,21 +358,7 @@ func gatewayUserDTO(u *store.User, serverID string) map[string]any {
 		"HasConfiguredPassword":     u.PasswordHash != "",
 		"HasConfiguredEasyPassword": false,
 		"EnableAutoLogin":           false,
-		"Configuration": map[string]any{
-			"PlayDefaultAudioTrack":      true,
-			"DisplayMissingEpisodes":     false,
-			"GroupedFolders":             []string{},
-			"SubtitleMode":               "Default",
-			"DisplayCollectionsView":     true,
-			"EnableLocalPassword":        false,
-			"OrderedViews":               []string{},
-			"LatestItemsExcludes":        []string{},
-			"MyMediaExcludes":            []string{},
-			"HidePlayedInLatest":         true,
-			"RememberAudioSelections":    true,
-			"RememberSubtitleSelections": true,
-			"EnableNextEpisodeAutoPlay":  true,
-		},
+		"Configuration":             cfg,
 		"Policy": map[string]any{
 			"IsAdministrator":                 isAdmin,
 			"IsHidden":                        false,
@@ -360,7 +427,7 @@ func (s *Server) writeGatewayAuthResult(w http.ResponseWriter, ctx context.Conte
 	}
 	serverID := store.NativeID("pocket-watch-server", s.cfg.DataDir)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"User":        gatewayUserDTO(u, serverID),
+		"User":        s.gatewayUserDTO(ctx, u, serverID),
 		"SessionInfo": gatewaySessionDTO(store.RandomToken(12), u, appName, deviceName, time.Now()),
 		"AccessToken": plain,
 		"ServerId":    serverID,
@@ -562,7 +629,7 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 	// ---- Users ----
 	serverID := store.NativeID("pocket-watch-server", s.cfg.DataDir)
 	if r.Method == http.MethodGet && (strings.EqualFold(path, "/Users") || strings.EqualFold(path, "/Users/Me")) {
-		dto := gatewayUserDTO(u, serverID)
+		dto := s.gatewayUserDTO(ctx, u, serverID)
 		if strings.EqualFold(path, "/Users") {
 			writeJSON(w, http.StatusOK, []any{dto})
 		} else {
@@ -570,8 +637,44 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		}
 		return
 	}
+	if r.Method == http.MethodPost && (strings.EqualFold(path, "/Users/Configuration") || (strings.HasPrefix(strings.ToLower(path), "/users/") && strings.HasSuffix(strings.ToLower(path), "/configuration"))) {
+		var body struct {
+			AudioLanguagePreference    *string `json:"AudioLanguagePreference"`
+			SubtitleLanguagePreference *string `json:"SubtitleLanguagePreference"`
+			SubtitleMode               *string `json:"SubtitleMode"`
+			EnableNextEpisodeAutoPlay  *bool   `json:"EnableNextEpisodeAutoPlay"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body) == nil {
+			if cur, err := s.store.GetSettings(ctx, u.ID); err == nil {
+				if body.AudioLanguagePreference != nil {
+					cur.AudioLang = strings.TrimSpace(strings.ToLower(*body.AudioLanguagePreference))
+				}
+				if body.SubtitleLanguagePreference != nil {
+					cur.SubtitleLang = strings.TrimSpace(strings.ToLower(*body.SubtitleLanguagePreference))
+				}
+				if body.SubtitleMode != nil {
+					switch strings.ToLower(strings.TrimSpace(*body.SubtitleMode)) {
+					case "always":
+						cur.SubtitleMode = "always"
+					case "onlyforced":
+						cur.SubtitleMode = "forced"
+					case "none":
+						cur.SubtitleMode = "off"
+					default:
+						cur.SubtitleMode = "auto"
+					}
+				}
+				if body.EnableNextEpisodeAutoPlay != nil {
+					cur.AutoplayNext = *body.EnableNextEpisodeAutoPlay
+				}
+				_ = s.store.SaveUserSettings(ctx, u.ID, cur)
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.Method == http.MethodGet && strings.HasPrefix(strings.ToLower(path), "/users/") && strings.Count(strings.Trim(path, "/"), "/") == 1 {
-		writeJSON(w, http.StatusOK, gatewayUserDTO(u, serverID))
+		writeJSON(w, http.StatusOK, s.gatewayUserDTO(ctx, u, serverID))
 		return
 	}
 

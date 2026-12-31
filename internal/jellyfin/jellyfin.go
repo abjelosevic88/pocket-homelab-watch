@@ -375,32 +375,37 @@ type UserData struct {
 
 // MediaStream is one video, audio or subtitle stream.
 type MediaStream struct {
-	Index                  int     `json:"Index"`
-	Type                   string  `json:"Type"` // Video | Audio | Subtitle | EmbeddedImage
-	Codec                  string  `json:"Codec,omitempty"`
-	Language               string  `json:"Language,omitempty"`
-	Title                  string  `json:"Title,omitempty"`
-	DisplayTitle           string  `json:"DisplayTitle,omitempty"`
-	IsInterlaced           bool    `json:"IsInterlaced"`
-	IsDefault              bool    `json:"IsDefault"`
-	IsForced               bool    `json:"IsForced"`
-	IsExternal             bool    `json:"IsExternal"`
-	IsTextSubtitleStream   bool    `json:"IsTextSubtitleStream"`
-	SupportsExternalStream bool    `json:"SupportsExternalStream"`
-	IsHearingImpaired      bool    `json:"IsHearingImpaired"`
-	IsOriginal             bool    `json:"IsOriginal"`
-	Width                  int     `json:"Width,omitempty"`
-	Height                 int     `json:"Height,omitempty"`
-	Channels               int     `json:"Channels,omitempty"`
-	ChannelLayout          string  `json:"ChannelLayout,omitempty"`
-	BitRate                int64   `json:"BitRate,omitempty"`
-	VideoRange             string  `json:"VideoRange"`
-	VideoRangeType         string  `json:"VideoRangeType"`
-	AudioSpatialFormat     string  `json:"AudioSpatialFormat"`
-	RealFrameRate          float64 `json:"RealFrameRate,omitempty"`
-	DeliveryMethod         string  `json:"DeliveryMethod,omitempty"`
-	DeliveryURL            string  `json:"DeliveryUrl,omitempty"`
-	Path                   string  `json:"Path,omitempty"` // external subtitle files
+	Index                    int     `json:"Index"`
+	Type                     string  `json:"Type"` // Video | Audio | Subtitle | EmbeddedImage
+	Codec                    string  `json:"Codec,omitempty"`
+	Language                 string  `json:"Language,omitempty"`
+	Title                    string  `json:"Title,omitempty"`
+	DisplayTitle             string  `json:"DisplayTitle,omitempty"`
+	IsInterlaced             bool    `json:"IsInterlaced"`
+	IsDefault                bool    `json:"IsDefault"`
+	IsForced                 bool    `json:"IsForced"`
+	IsExternal               bool    `json:"IsExternal"`
+	IsTextSubtitleStream     bool    `json:"IsTextSubtitleStream"`
+	SupportsExternalStream   bool    `json:"SupportsExternalStream"`
+	IsHearingImpaired        bool    `json:"IsHearingImpaired"`
+	IsOriginal               bool    `json:"IsOriginal"`
+	Width                    int     `json:"Width,omitempty"`
+	Height                   int     `json:"Height,omitempty"`
+	Channels                 int     `json:"Channels,omitempty"`
+	ChannelLayout            string  `json:"ChannelLayout,omitempty"`
+	BitRate                  int64   `json:"BitRate,omitempty"`
+	VideoRange               string  `json:"VideoRange"`
+	VideoRangeType           string  `json:"VideoRangeType"`
+	AudioSpatialFormat       string  `json:"AudioSpatialFormat"`
+	RealFrameRate            float64 `json:"RealFrameRate,omitempty"`
+	DeliveryMethod           string  `json:"DeliveryMethod,omitempty"`
+	DeliveryURL              string  `json:"DeliveryUrl,omitempty"`
+	Path                     string  `json:"Path,omitempty"` // external subtitle files
+	LocalizedUndefined       string  `json:"LocalizedUndefined,omitempty"`
+	LocalizedDefault         string  `json:"LocalizedDefault,omitempty"`
+	LocalizedForced          string  `json:"LocalizedForced,omitempty"`
+	LocalizedExternal        string  `json:"LocalizedExternal,omitempty"`
+	LocalizedHearingImpaired string  `json:"LocalizedHearingImpaired,omitempty"`
 }
 
 // MediaSource is one playable version of an item.
