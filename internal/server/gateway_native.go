@@ -466,7 +466,17 @@ func (s *Server) authenticateJellyfinLogin(ctx context.Context, ident, pw string
 func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *store.User, jc *jfConn, tok, path string) {
 	ctx := r.Context()
 	q := normQueryUUIDs(r.URL.Query())
-	nb := jc.c
+	app, dev, devID, _ := parseMediaBrowserHeader(r)
+	clientKey := firstNonEmpty(devID, strings.TrimSpace(app+"|"+dev), r.UserAgent())
+	nbTyped := &nativeBackend{
+		s:          s,
+		u:          u,
+		account:    jc.user,
+		clientKey:  clientKey,
+		clientName: app,
+		deviceName: dev,
+	}
+	var nb watchClient = nbTyped
 
 	// ---- System info ----
 	if r.Method == http.MethodGet && (strings.EqualFold(path, "/System/Info") || strings.EqualFold(path, "/System/Info/Public")) {
@@ -1122,18 +1132,20 @@ func (s *Server) handleNativeGateway(w http.ResponseWriter, r *http.Request, u *
 		case "/sessions/playing/stopped":
 			kind = "Stopped"
 		}
-		_ = nb.Report(ctx, kind, body)
+		accepted, _ := nbTyped.reportChecked(ctx, kind, body)
 		// Also update Pocket Watch's own watch history on stop or completion from external TV apps (Wholphin)!
-		if itemID, _ := body["ItemId"].(string); itemID != "" {
-			if it, err := nb.Item(ctx, itemID); err == nil && (it.Type == "Movie" || it.Type == "Episode") {
-				pos := int(anyInt64(body["PositionTicks"]) / jellyfin.Ticks)
-				rt := int(it.RunTimeTicks / jellyfin.Ticks)
-				done := rt > 0 && pos*100 >= rt*90
-				if kind == "Stopped" && (pos >= 60 || done) {
-					x := watchFromItem(it, store.Now(), "pocket")
-					x.Position, x.Seconds, x.Completed = pos, pos, done
-					x.Device = "TV / Jellyfin app"
-					_, _ = s.store.UpsertWatch(ctx, u.ID, &x)
+		if accepted {
+			if itemID, _ := body["ItemId"].(string); itemID != "" {
+				if it, err := nb.Item(ctx, itemID); err == nil && (it.Type == "Movie" || it.Type == "Episode") {
+					pos := int(anyInt64(body["PositionTicks"]) / jellyfin.Ticks)
+					rt := int(it.RunTimeTicks / jellyfin.Ticks)
+					done := rt > 0 && pos*100 >= rt*90
+					if kind == "Stopped" && (pos >= 60 || done) {
+						x := watchFromItem(it, store.Now(), "pocket")
+						x.Position, x.Seconds, x.Completed = pos, pos, done
+						x.Device = firstNonEmpty(app, "TV / Jellyfin app")
+						_, _ = s.store.UpsertWatch(ctx, u.ID, &x)
+					}
 				}
 			}
 		}

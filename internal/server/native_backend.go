@@ -62,9 +62,95 @@ type nativeSession struct {
 	UpdatedAt  time.Time
 }
 
+type nativeItemOwner struct {
+	SessionID string
+	ClientKey string
+	ClaimedAt time.Time
+}
+
 type nativeSessions struct {
-	mu   sync.Mutex
-	list map[string]*nativeSession
+	mu         sync.Mutex
+	list       map[string]*nativeSession
+	owners     map[string]*nativeItemOwner // "<uid>:<itemID>" -> latest playback owner
+	superseded map[string]time.Time        // PlaySessionId -> time superseded by a newer session
+}
+
+func ownerKey(uid int64, itemID string) string {
+	return strconv.FormatInt(uid, 10) + ":" + itemID
+}
+
+func (ns *nativeSessions) claim(uid int64, itemID, sessID, clientKey string) {
+	if itemID == "" || (sessID == "" && clientKey == "") {
+		return
+	}
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if ns.owners == nil {
+		ns.owners = map[string]*nativeItemOwner{}
+	}
+	if ns.superseded == nil {
+		ns.superseded = map[string]time.Time{}
+	}
+	now := time.Now()
+	k := ownerKey(uid, itemID)
+	if prev := ns.owners[k]; prev != nil && prev.SessionID != "" && prev.SessionID != sessID {
+		ns.superseded[prev.SessionID] = now
+	}
+	if sessID != "" {
+		delete(ns.superseded, sessID)
+	}
+	ns.owners[k] = &nativeItemOwner{
+		SessionID: sessID,
+		ClientKey: clientKey,
+		ClaimedAt: now,
+	}
+	// Prune old superseded entries so memory stays bounded.
+	if len(ns.superseded) > 256 {
+		for id, ts := range ns.superseded {
+			if now.Sub(ts) > 24*time.Hour {
+				delete(ns.superseded, id)
+			}
+		}
+	}
+}
+
+func (ns *nativeSessions) isStaleReport(uid int64, itemID, sessID, clientKey, kind string, paused bool, posTicks, curPosTicks int64) (bool, string) {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if sessID != "" {
+		if _, dead := ns.superseded[sessID]; dead {
+			return true, "superseded session"
+		}
+	}
+	owner := ns.owners[ownerKey(uid, itemID)]
+	if owner == nil || time.Since(owner.ClaimedAt) > 12*time.Hour {
+		return false, ""
+	}
+	if owner.ClientKey != "" && clientKey != "" && owner.ClientKey != clientKey {
+		if sessID != "" && owner.SessionID != "" && sessID != owner.SessionID {
+			return true, "non-owner session"
+		}
+		if paused || (curPosTicks > 0 && posTicks < curPosTicks) {
+			return true, "non-owner device"
+		}
+	}
+	return false, ""
+}
+
+func (ns *nativeSessions) isStaleUserDataPosition(uid int64, itemID, clientKey string, newPos, curPos int64, curPlayed bool) bool {
+	if newPos <= 0 {
+		return false
+	}
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	owner := ns.owners[ownerKey(uid, itemID)]
+	if owner == nil || time.Since(owner.ClaimedAt) > 12*time.Hour {
+		return false
+	}
+	if owner.ClientKey == "" || clientKey == "" || owner.ClientKey == clientKey {
+		return false
+	}
+	return curPlayed || (curPos > 0 && newPos < curPos)
 }
 
 func (ns *nativeSessions) set(sess *nativeSession) {
@@ -101,9 +187,19 @@ func (ns *nativeSessions) active(uid int64, within time.Duration) []*nativeSessi
 
 // nativeBackend adapts *native.Engine + *store.Store to watchClient for one person.
 type nativeBackend struct {
-	s       *Server
-	u       *store.User
-	account string
+	s          *Server
+	u          *store.User
+	account    string
+	clientKey  string
+	clientName string
+	deviceName string
+}
+
+func (b *nativeBackend) effClientKey() string {
+	if b.clientKey != "" {
+		return b.clientKey
+	}
+	return "pocket-watch-web"
 }
 
 func nativeUserUUID(uid int64) string {
@@ -939,20 +1035,37 @@ func (b *nativeBackend) SaveUserData(ctx context.Context, id string, data map[st
 		return &jellyfin.Error{Status: 404, Msg: "not found"}
 	}
 	cur := b.s.store.GetNativeUserData(ctx, b.u.ID, id)
+	stalePos := false
 	if v, ok := data["PlaybackPositionTicks"]; ok {
-		cur.PositionTicks = anyInt64(v)
-	}
-	if v, ok := data["Played"].(bool); ok {
-		cur.Played = v
-		if v && cur.PlayCount == 0 {
-			cur.PlayCount = 1
+		newPos := anyInt64(v)
+		if b.s.nativeSess.isStaleUserDataPosition(b.u.ID, id, b.effClientKey(), newPos, cur.PositionTicks, cur.Played) {
+			stalePos = true
+			if b.s.log != nil {
+				b.s.log.Info("ignoring stale UserData position from non-owner device", "item_id", id, "client", b.effClientKey(), "stale_pos_s", newPos/jellyfin.Ticks, "kept_pos_s", cur.PositionTicks/jellyfin.Ticks)
+			}
+		} else {
+			cur.PositionTicks = newPos
 		}
 	}
-	if v, ok := data["PlayCount"]; ok {
+	if v, ok := data["Played"].(bool); ok {
+		if !(stalePos && !v) {
+			cur.Played = v
+			if v && cur.PlayCount == 0 {
+				cur.PlayCount = 1
+			}
+		}
+	}
+	if v, ok := data["PlayCount"]; ok && !stalePos {
 		cur.PlayCount = int(anyInt64(v))
 	}
 	if v, ok := data["IsFavorite"].(bool); ok {
 		cur.IsFavorite = v
+	}
+	if stalePos {
+		// Only persist non-position changes (e.g. IsFavorite) if any were included.
+		if _, hasFav := data["IsFavorite"]; !hasFav {
+			return nil
+		}
 	}
 	if v, ok := data["LastPlayedDate"].(string); ok && v != "" {
 		cur.LastPlayedDate = v
@@ -970,20 +1083,31 @@ func (b *nativeBackend) PlaybackInfo(ctx context.Context, id string, body map[st
 	if err != nil {
 		return nil, &jellyfin.Error{Status: 404, Msg: "not found"}
 	}
-	return b.s.native.DecidePlayback(it, body)
+	pi, err := b.s.native.DecidePlayback(it, body)
+	if err == nil && pi != nil {
+		b.s.nativeSess.claim(b.u.ID, it.ID, pi.PlaySessionID, b.effClientKey())
+	}
+	return pi, err
 }
 
 func (b *nativeBackend) Report(ctx context.Context, kind string, body map[string]any) error {
+	_, err := b.reportChecked(ctx, kind, body)
+	return err
+}
+
+// reportChecked saves playback progress unless the report comes from a superseded or
+// stale background session on another device. Returns true when progress was accepted.
+func (b *nativeBackend) reportChecked(ctx context.Context, kind string, body map[string]any) (bool, error) {
 	itemID, _ := body["ItemId"].(string)
 	sessID, _ := body["PlaySessionId"].(string)
 	if itemID == "" {
-		return nil
+		return false, nil
 	}
 	posTicks := anyInt64(body["PositionTicks"])
 	paused, _ := body["IsPaused"].(bool)
 	it, err := b.s.store.GetNativeItem(ctx, itemID)
 	if err != nil {
-		return nil
+		return false, nil
 	}
 	st, _ := b.s.store.GetSettings(ctx, b.u.ID)
 	pct := st.Completion
@@ -991,10 +1115,22 @@ func (b *nativeBackend) Report(ctx context.Context, kind string, body map[string
 		pct = 90
 	}
 	ud := b.s.store.GetNativeUserData(ctx, b.u.ID, itemID)
+	clientKey := b.effClientKey()
+	lkind := strings.ToLower(kind)
+	if lkind == "" {
+		// Fresh playback start (/Sessions/Playing) claims ownership for this device/session.
+		b.s.nativeSess.claim(b.u.ID, itemID, sessID, clientKey)
+	} else if stale, reason := b.s.nativeSess.isStaleReport(b.u.ID, itemID, sessID, clientKey, kind, paused, posTicks, ud.PositionTicks); stale {
+		if b.s.log != nil {
+			b.s.log.Info("ignoring stale playback report", "kind", kind, "reason", reason, "item_id", itemID, "client", clientKey, "stale_pos_s", posTicks/jellyfin.Ticks, "kept_pos_s", ud.PositionTicks/jellyfin.Ticks)
+		}
+		return false, nil
+	}
+
 	ud.LastPlayedDate = store.Now()
 	done := it.RunTimeTicks > 0 && posTicks*100 >= it.RunTimeTicks*int64(pct)
 
-	switch strings.ToLower(kind) {
+	switch lkind {
 	case "stopped":
 		if sessID != "" {
 			b.s.nativeSess.remove(sessID)
@@ -1015,7 +1151,8 @@ func (b *nativeBackend) Report(ctx context.Context, kind string, body map[string
 				SessionID:  sessID,
 				UserID:     b.u.ID,
 				UserName:   b.account,
-				ClientName: "Pocket Watch",
+				ClientName: firstNonEmpty(b.clientName, "Pocket Watch"),
+				DeviceName: b.deviceName,
 				ItemID:     itemID,
 				Position:   posTicks,
 				IsPaused:   paused,
@@ -1031,7 +1168,7 @@ func (b *nativeBackend) Report(ctx context.Context, kind string, body map[string
 			ud.PositionTicks = posTicks
 		}
 	}
-	return b.s.store.SaveNativeUserData(ctx, ud)
+	return true, b.s.store.SaveNativeUserData(ctx, ud)
 }
 
 func (b *nativeBackend) StopEncoding(ctx context.Context, playSessionID string) error {
